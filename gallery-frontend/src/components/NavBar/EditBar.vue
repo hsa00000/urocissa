@@ -1,3 +1,21 @@
+<script setup lang="ts">
+import { useCollectionStore } from '@/store/collectionStore'
+import { usePrefetchStore } from '@/store/prefetchStore'
+import BatchMenu from '@Menu/BatchMenu.vue'
+import { useRoute } from 'vue-router'
+import { getIsolationIdByRoute } from '@utils/getter'
+import BtnCompare from '@Menu/MenuButton/BtnCompare.vue'
+import LeaveEdit from '@Menu/MenuButton/BtnLeaveEdit.vue'
+import SelectAll from '@Menu/MenuButton/BtnSelectAll.vue'
+import SelectClear from '@Menu/MenuButton/BtnSelectClear.vue'
+import SelectInverse from '@Menu/MenuButton/BtnSelectInverse.vue'
+const route = useRoute()
+const isolationId = getIsolationIdByRoute(route)
+
+const collectionStore = useCollectionStore(isolationId)
+const prefetchStore = usePrefetchStore(isolationId)
+</script>
+
 <template>
   <v-toolbar class="bg-surface">
     <LeaveEdit />
@@ -8,6 +26,7 @@
     >
     </v-card>
     <v-spacer></v-spacer>
+    <BtnCompare :isolation-id="isolationId" />
     <SelectInverse :isolation-id="isolationId" />
     <SelectAll
       v-if="
@@ -20,20 +39,3 @@
     <BatchMenu />
   </v-toolbar>
 </template>
-
-<script lang="ts" setup>
-import { useCollectionStore } from '@/store/collectionStore'
-import { usePrefetchStore } from '@/store/prefetchStore'
-import BatchMenu from '@Menu/BatchMenu.vue'
-import { useRoute } from 'vue-router'
-import { getIsolationIdByRoute } from '@utils/getter'
-import LeaveEdit from '@Menu/MenuButton/BtnLeaveEdit.vue'
-import SelectAll from '@Menu/MenuButton/BtnSelectAll.vue'
-import SelectClear from '@Menu/MenuButton/BtnSelectClear.vue'
-import SelectInverse from '@Menu/MenuButton/BtnSelectInverse.vue'
-const route = useRoute()
-const isolationId = getIsolationIdByRoute(route)
-
-const collectionStore = useCollectionStore(isolationId)
-const prefetchStore = usePrefetchStore(isolationId)
-</script>

@@ -1,11 +1,30 @@
+<script setup lang="ts">
+import { EnrichedUnifiedData, IsolationId } from '@type/types'
+
+import DisplayDatabaseVideo from './DisplayDatabaseVideo.vue'
+import DisplayDatabaseImage from './DisplayDatabaseImage.vue'
+
+const emit = defineEmits<{ lock: [active: boolean] }>()
+
+defineProps<{
+  isolationId: IsolationId
+  hash: string
+  index: number
+  abstractData: EnrichedUnifiedData
+  enableWatch: boolean
+}>()
+</script>
+
 <template>
-  <div
+  <v-sheet
+    color="transparent"
     v-if="abstractData && (abstractData.type === 'image' || abstractData.type === 'video')"
     id="col-ref"
-    class="h-100 d-flex align-center justify-center"
+    class="w-100 h-100 d-flex align-center justify-center"
   >
     <DisplayDatabaseImage
-      :key="index"
+      :key="abstractData.id"
+      @lock="emit('lock', $event)"
       v-if="abstractData.type === 'image'"
       :isolation-id="isolationId"
       :index="index"
@@ -34,20 +53,5 @@
         <div>Please check back later.</div>
       </div>
     </v-card>
-  </div>
+  </v-sheet>
 </template>
-
-<script setup lang="ts">
-import { EnrichedUnifiedData, IsolationId } from '@type/types'
-
-import DisplayDatabaseVideo from './DisplayDatabaseVideo.vue'
-import DisplayDatabaseImage from './DisplayDatabaseImage.vue'
-
-defineProps<{
-  isolationId: IsolationId
-  hash: string
-  index: number
-  abstractData: EnrichedUnifiedData
-  enableWatch: boolean
-}>()
-</script>
