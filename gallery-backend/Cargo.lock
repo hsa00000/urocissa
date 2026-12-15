@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "urocissa"
-version = "3.4.2"
+version = "3.4.3"
 dependencies = [
  "anyhow",
  "arrayvec",
