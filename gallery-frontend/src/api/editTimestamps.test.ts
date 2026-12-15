@@ -24,13 +24,21 @@ describe('timestamp editing', () => {
     expect(parseTimestamp('', 0)).toBeNaN()
   })
   it('uses global page positions and retains relative distances for shift', () => {
-    const row = { filename: 'photo', timestamp: 5000, reorderTimestamp: 2000 }
+    const row = { filename: 'photo', timestamp: 5000, reorderTimestamp: 2000, automaticTimestamp: null }
     const settings = { mode: 'incremental' as const, baseTimestamp: 100, intervalMs: 10, anchor: null }
     expect(previewTimestamp(row, 50, settings, null)).toBe(600)
     expect(previewTimestamp(row, 50, { ...settings, mode: 'reorder' }, null)).toBe(2000)
     expect(previewTimestamp(row, 50, { ...settings, mode: 'shift' }, 4000)).toBe(1100)
     expect(previewTimestamp(row, 50, { ...settings, mode: 'shift' }, null)).toBe(5000)
     expect(previewTimestamp(row, 50, { ...settings, mode: 'shift' }, 0)).toBe(5100)
+  })
+
+  it('previews clearing only manual timestamps, including a fallback at the epoch', () => {
+    const row = { filename: 'photo', timestamp: 5000, reorderTimestamp: 2000, automaticTimestamp: null }
+    const clear = { mode: 'clear' as const, baseTimestamp: 0, intervalMs: 0, anchor: null }
+    expect(previewTimestamp(row, 0, clear, null)).toBe(5000)
+    expect(previewTimestamp({ ...row, automaticTimestamp: 0 }, 50, clear, null)).toBe(0)
+    expect(previewTimestamp({ ...row, automaticTimestamp: -100 }, 51, clear, null)).toBe(-100)
   })
 
   it('round trips the seven fields across day boundaries, including the epoch', () => {
