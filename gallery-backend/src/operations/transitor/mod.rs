@@ -56,26 +56,22 @@ pub fn clear_abstract_data_metadata(abstract_data: &mut AbstractData, show_metad
 }
 
 pub fn abstract_data_to_database_timestamp_return(
-    mut abstract_data: AbstractData,
+    abstract_data: AbstractData,
     timestamp: i64,
     show_download: bool,
     show_metadata: bool,
-) -> DataBaseTimestampReturn {
+) -> crate::router::AppResult<DataBaseTimestampReturn> {
     // Create the return object first (which computes timestamp from abstract_data)
-    let result = DataBaseTimestampReturn::new(
-        abstract_data.clone(),
+    let mut result = DataBaseTimestampReturn::new(
+        abstract_data,
         crate::public::constant::DEFAULT_PRIORITY_LIST,
         timestamp,
         show_download,
-    );
+    )?;
 
     // Then clear metadata from the abstract_data
-    clear_abstract_data_metadata(&mut abstract_data, show_metadata);
+    clear_abstract_data_metadata(&mut result.abstract_data, show_metadata);
 
     // Return with the cleared abstract_data but the original computed timestamp
-    DataBaseTimestampReturn {
-        abstract_data,
-        timestamp: result.timestamp,
-        token: result.token,
-    }
+    Ok(result)
 }

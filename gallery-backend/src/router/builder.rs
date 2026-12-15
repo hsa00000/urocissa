@@ -152,8 +152,9 @@ pub fn build_rocket_with_config(app_config: AppConfig) -> rocket::Rocket<rocket:
 mod test_build_rocket_with_config {
     use super::*;
 
-    #[test]
-    fn test_build_rocket_config() {
+    #[rocket::async_test]
+    async fn test_build_rocket_config() {
+        use rocket::listener::{Bind, tcp::TcpListener};
         let mut config = create_dummy_config();
         config.public.port = 9999;
         config.public.address = "0.0.0.0".to_string();
@@ -177,6 +178,10 @@ mod test_build_rocket_with_config {
         let limits: rocket::data::Limits =
             figment.extract_inner("limits").expect("limits not found");
         assert_eq!(limits.get("json"), Some(ByteUnit::MiB * 20));
+
+        let app = rocket.ignite().await.unwrap();
+        let endpoint = TcpListener::bind_endpoint(&app).unwrap();
+        assert_eq!(endpoint.tcp(), Some("0.0.0.0:9999".parse().unwrap()));
     }
 }
 
@@ -193,6 +198,6 @@ fn mount_frontend(app: rocket::Rocket<rocket::Build>) -> rocket::Rocket<rocket::
         // Development mode: Assume frontend dist folder is in sibling directory
         let asset_path = PathBuf::from("../gallery-frontend/dist/assets");
         info!("Serving assets from: {:?}", asset_path);
-        app.mount("/assets", FileServer::from(asset_path))
+        app.mount("/assets", FileServer::new(asset_path))
     }
 }

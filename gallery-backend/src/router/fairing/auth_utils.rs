@@ -40,14 +40,11 @@ pub fn extract_bearer_token<'a>(req: &'a Request<'_>) -> Result<&'a str> {
 
 /// Decode JWT token with given claims type and validation
 pub fn my_decode_token<T: DeserializeOwned>(token: &str, validation: &Validation) -> Result<T> {
-    let secret_key = APP_CONFIG
-        .get()
-        .unwrap()
-        .read()
-        .unwrap()
-        .get_jwt_secret_key();
+    let secret_key = crate::router::claims::secret_key()?;
 
-    match decode::<T>(token, &DecodingKey::from_secret(&secret_key), validation) {
+    match DecodingKey::from_secret(&secret_key)
+        .and_then(|decoding_key| decode::<T>(token, &decoding_key, validation))
+    {
         Ok(token_data) => Ok(token_data.claims),
         Err(err) => {
             info!("Token decode failed: {err:?}");

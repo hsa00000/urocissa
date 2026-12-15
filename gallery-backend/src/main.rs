@@ -164,13 +164,20 @@ fn main() {
         info!("Rocket thread starting.");
         if let Err(e) = ROCKET_RUNTIME.block_on(async {
             let rocket = router::build_rocket();
+            #[cfg(feature = "auto-open-browser")]
+            let rocket = rocket.attach(rocket::fairing::AdHoc::on_liftoff("Open browser", |app| {
+                Box::pin(async move {
+                    if let Some(address) = app.endpoints().find_map(rocket::listener::Endpoint::tcp)
+                    {
+                        open_browser(address.port());
+                    }
+                })
+            }));
             #[cfg(feature = "performance-test")]
             eprintln!("performance startup: rocket routes built");
             let rocket = rocket.ignite().await?;
             #[cfg(feature = "performance-test")]
             eprintln!("performance startup: rocket ignited");
-            #[cfg(feature = "auto-open-browser")]
-            let port = rocket.config().port;
             let shutdown_handle = rocket.shutdown();
 
             // Manually handle Ctrl-C to trigger graceful shutdown
@@ -181,11 +188,7 @@ fn main() {
                 shutdown_handle.notify();
             });
 
-            // Open browser after server starts listening
-            let launch_future = rocket.launch();
-            #[cfg(feature = "auto-open-browser")]
-            open_browser(port);
-            launch_future.await.map_err(anyhow::Error::from)
+            rocket.launch().await
         }) {
             #[cfg(feature = "performance-test")]
             eprintln!("performance startup: rocket error: {e:#}");

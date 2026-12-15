@@ -319,7 +319,7 @@ pub(crate) fn cache_prefetch(query_hash: u64, prefetch: Prefetch) {
 fn check_query_cache(
     query_hash: u64,
     resolved_share_option: &mut Option<ResolvedShare>,
-) -> Option<Json<PrefetchReturn>> {
+) -> AppResult<Option<Json<PrefetchReturn>>> {
     let find_cache_start_time = Instant::now();
 
     // Check cache first
@@ -330,11 +330,11 @@ fn check_query_cache(
             "Query cache found"
         );
         let claims = ClaimsTimestamp::new(mem::take(resolved_share_option), prefetch.timestamp);
-        return Some(Json(PrefetchReturn::new(
+        return Ok(Some(Json(PrefetchReturn::new(
             prefetch,
-            claims.encode(),
+            claims.encode()?,
             claims.resolved_share_opt,
-        )));
+        ))));
     }
 
     crate::perf_timing!(
@@ -342,7 +342,7 @@ fn check_query_cache(
         find_cache_start_time,
         "Query cache not found. Generate a new one."
     );
-    None
+    Ok(None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -582,7 +582,7 @@ fn create_json_response(
     reduced_data_vector_length: usize,
     query_hash: Option<u64>,
     resolved_share_option: Option<ResolvedShare>,
-) -> Json<PrefetchReturn> {
+) -> AppResult<Json<PrefetchReturn>> {
     let json_start_time = Instant::now();
 
     let prefetch = Prefetch::new(
@@ -600,7 +600,7 @@ fn create_json_response(
     let claims = ClaimsTimestamp::new(resolved_share_option, timestamp_millis);
     let json = Json(PrefetchReturn::new(
         prefetch,
-        claims.encode(),
+        claims.encode()?,
         claims.resolved_share_opt,
     ));
 
@@ -610,7 +610,7 @@ fn create_json_response(
         "Create JSON response"
     );
 
-    json
+    Ok(json)
 }
 
 // -----------------------------------------------------------------------------
@@ -631,7 +631,7 @@ fn execute_prefetch_logic(
 
     // Step 2: Check if query cache is available
     if let Some(query_hash) = query_hash
-        && let Some(cached_response) = check_query_cache(query_hash, &mut resolved_share_option)
+        && let Some(cached_response) = check_query_cache(query_hash, &mut resolved_share_option)?
     {
         return Ok(cached_response);
     }
@@ -663,7 +663,7 @@ fn execute_prefetch_logic(
         "(total time) Get_data_length complete"
     );
 
-    Ok(json)
+    json
 }
 
 fn constrain_query_to_share(

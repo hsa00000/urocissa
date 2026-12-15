@@ -12,6 +12,9 @@ pub mod guard_share;
 pub mod guard_timestamp;
 pub mod guard_upload;
 
+#[cfg(test)]
+mod token_tests;
+
 pub fn generate_fairing_routes() -> Vec<Route> {
     routes![
         guard_timestamp::renew_timestamp_token,

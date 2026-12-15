@@ -9,12 +9,13 @@ use crate::router::{
 };
 use rocket::fs::NamedFile;
 use rocket::response::Responder;
-use rocket_seek_stream::SeekStream;
 use std::path::PathBuf;
 
+mod mp4;
+
 #[derive(Responder)]
-pub enum CompressedFileResponse<'a> {
-    SeekStream(SeekStream<'a>),
+pub enum CompressedFileResponse {
+    Video(mp4::Video),
     NamedFile(NamedFile),
 }
 
@@ -23,7 +24,7 @@ pub async fn compressed_file(
     auth_guard: GuardResult<GuardShare>,
     hash_guard: GuardResult<GuardHash>,
     file_path: PathBuf,
-) -> AppResult<CompressedFileResponse<'static>> {
+) -> AppResult<CompressedFileResponse> {
     let _ = auth_guard?;
     let _ = hash_guard?;
     let root = get_data_path();
@@ -33,8 +34,9 @@ pub async fn compressed_file(
         .extension()
         .and_then(std::ffi::OsStr::to_str)
     {
-        Some("mp4") => SeekStream::from_path(&compressed_file_path)
-            .map(CompressedFileResponse::SeekStream)
+        Some("mp4") => mp4::Video::open(&compressed_file_path)
+            .await
+            .map(CompressedFileResponse::Video)
             .or_raise(|| {
                 (
                     ErrorKind::IO,
@@ -79,7 +81,7 @@ pub async fn imported_file(
     auth: GuardResult<GuardShare>,
     hash_guard: GuardResult<GuardHashOriginal>,
     file_path: PathBuf,
-) -> AppResult<CompressedFileResponse<'static>> {
+) -> AppResult<CompressedFileResponse> {
     let _ = auth?;
     let _ = hash_guard?;
     let root = get_data_path();

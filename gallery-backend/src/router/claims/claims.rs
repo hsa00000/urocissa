@@ -1,7 +1,6 @@
 // src/router/claims/claims.rs
 use crate::public::structure::album::ResolvedShare;
 use chrono::Utc;
-use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,15 +47,7 @@ impl Claims {
         }
     }
 
-    pub fn encode(&self) -> String {
-        use crate::public::structure::config::APP_CONFIG;
-
-        let config = APP_CONFIG.get().unwrap().read().unwrap();
-        self.encode_with_key(&config.get_jwt_secret_key())
-    }
-
-    pub fn encode_with_key(&self, key: &[u8]) -> String {
-        encode(&Header::default(), &self, &EncodingKey::from_secret(key))
-            .expect("Failed to generate token")
+    pub fn encode(&self) -> crate::router::AppResult<String> {
+        super::sign(self)
     }
 }

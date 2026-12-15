@@ -1,4 +1,3 @@
-use jsonwebtoken::{DecodingKey, decode};
 use log::warn;
 use rocket::Request;
 use rocket::http::Status;
@@ -7,7 +6,6 @@ use rocket::serde::json::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::public::error::{AppError, ErrorKind, ResultExt};
-use crate::public::structure::config::APP_CONFIG;
 use crate::router::claims::claims_timestamp::ClaimsTimestamp;
 use crate::router::fairing::VALIDATION;
 use crate::router::{AppResult, GuardError, GuardResult}; // Import AppError stuff
@@ -101,31 +99,10 @@ pub async fn renew_timestamp_token(
     let _ = auth?;
     tokio::task::spawn_blocking(move || {
         let token = token_request.into_inner().token;
-        let token_data = match decode::<ClaimsTimestamp>(
-            &token,
-            &DecodingKey::from_secret(
-                &APP_CONFIG
-                    .get()
-                    .unwrap()
-                    .read()
-                    .unwrap()
-                    .get_jwt_secret_key(),
-            ),
-            &VALIDATION_ALLOW_EXPIRED,
-        ) {
-            Ok(data) => data,
-            Err(err) => {
-                warn!("Token renewal failed: unable to decode token, error: {err:#?}");
-                return Err(AppError::new(
-                    ErrorKind::Auth,
-                    "Unauthorized: Invalid token",
-                ));
-            }
-        };
-
-        let claims = token_data.claims;
+        let claims = my_decode_token::<ClaimsTimestamp>(&token, &VALIDATION_ALLOW_EXPIRED)
+            .map_err(|_| AppError::new(ErrorKind::Auth, "Unauthorized: Invalid token"))?;
         let new_claims = ClaimsTimestamp::new(claims.resolved_share_opt, claims.timestamp);
-        let new_token = new_claims.encode();
+        let new_token = new_claims.encode()?;
 
         Ok(Json(RenewTimestampTokenReturn { token: new_token }))
     })

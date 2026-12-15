@@ -25,7 +25,7 @@ pub fn authenticate(password: Json<String>) -> AppResult<Json<String>> {
     };
 
     if is_valid {
-        let token = Claims::new_admin().encode();
+        let token = Claims::new_admin().encode()?;
         Ok(Json(token))
     } else {
         Err(AppError::new(ErrorKind::Auth, "Invalid password").context("Authentication failed"))

@@ -63,13 +63,12 @@ pub async fn get_data(
                         )
                     })?;
 
-                let database_timestamp_return = abstract_data_to_database_timestamp_return(
+                abstract_data_to_database_timestamp_return(
                     abstract_data,
                     timestamp,
                     show_download,
                     show_metadata,
-                );
-                Ok(database_timestamp_return)
+                )
             })
             .collect();
 

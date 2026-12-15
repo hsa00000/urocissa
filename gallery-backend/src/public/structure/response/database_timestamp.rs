@@ -18,27 +18,21 @@ impl DataBaseTimestampReturn {
         priority_list: &[&str],
         token_timestamp: i64,
         allow_original: bool,
-    ) -> Self {
+    ) -> crate::router::AppResult<Self> {
         let timestamp = abstract_data.compute_timestamp(priority_list);
-        let token = match &abstract_data {
-            AbstractData::Image(img) => {
-                ClaimsHash::new(img.object.id, token_timestamp, allow_original).encode()
-            }
-            AbstractData::Video(vid) => {
-                ClaimsHash::new(vid.object.id, token_timestamp, allow_original).encode()
-            }
-            AbstractData::Album(alb) => {
-                if let Some(cover_hash) = alb.metadata.cover {
-                    ClaimsHash::new(cover_hash, token_timestamp, allow_original).encode()
-                } else {
-                    String::new()
-                }
-            }
+        let hash = match &abstract_data {
+            AbstractData::Image(img) => Some(img.object.id),
+            AbstractData::Video(vid) => Some(vid.object.id),
+            AbstractData::Album(alb) => alb.metadata.cover,
         };
-        Self {
+        let token = hash
+            .map(|id| ClaimsHash::new(id, token_timestamp, allow_original).encode())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
             abstract_data,
             timestamp,
             token,
-        }
+        })
     }
 }

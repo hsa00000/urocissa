@@ -1,5 +1,4 @@
 // src/router/fairing/guard_hash.rs
-use jsonwebtoken::{DecodingKey, decode};
 use log::warn;
 use rocket::Request;
 use rocket::http::Status;
@@ -7,7 +6,6 @@ use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
 
 use crate::public::error::{AppError, ErrorKind, ResultExt};
-use crate::public::structure::config::APP_CONFIG;
 use crate::router::GuardError;
 use crate::router::claims::claims_hash::ClaimsHash;
 use crate::router::claims::claims_timestamp::ClaimsTimestamp;
@@ -149,32 +147,13 @@ pub async fn renew_hash_token(
 ) -> AppResult<Json<RenewHashTokenReturn>> {
     tokio::task::spawn_blocking(move || {
         let expired_hash_token = token_request.into_inner().expired_hash_token;
-        let token_data = match decode::<ClaimsHash>(
-            &expired_hash_token,
-            &DecodingKey::from_secret(
-                &APP_CONFIG
-                    .get()
-                    .unwrap()
-                    .read()
-                    .unwrap()
-                    .get_jwt_secret_key(),
-            ),
-            &VALIDATION_ALLOW_EXPIRED,
-        ) {
-            Ok(data) => data,
-            Err(err) => {
-                warn!("Token renewal failed: unable to decode token. Error: {err:#?}");
-                return Err(AppError::new(
-                    ErrorKind::Auth,
-                    "Unauthorized: Invalid token",
-                ));
-            }
-        };
+        let claims = my_decode_token::<ClaimsHash>(&expired_hash_token, &VALIDATION_ALLOW_EXPIRED)
+            .map_err(|_| AppError::new(ErrorKind::Auth, "Unauthorized: Invalid token"))?;
 
-        if token_data.claims.timestamp != auth.timestamp_decoded {
+        if claims.timestamp != auth.timestamp_decoded {
             warn!(
                 "Timestamp does not match. Received: {}, Expected: {}",
-                token_data.claims.timestamp, auth.timestamp_decoded
+                claims.timestamp, auth.timestamp_decoded
             );
             return Err(AppError::new(
                 ErrorKind::Auth,
@@ -182,9 +161,8 @@ pub async fn renew_hash_token(
             ));
         }
 
-        let claims = token_data.claims;
         let new_hash_claims = ClaimsHash::new(claims.hash, claims.timestamp, claims.allow_original);
-        let new_hash_token = new_hash_claims.encode();
+        let new_hash_token = new_hash_claims.encode()?;
 
         Ok(Json(RenewHashTokenReturn {
             token: new_hash_token,

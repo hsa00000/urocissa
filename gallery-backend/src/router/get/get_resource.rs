@@ -155,9 +155,9 @@ fn create_resource_snapshot(resource_id: &str) -> AppResult<RouteResourceSnapsho
         })?;
 
     let claims = ClaimsTimestamp::new(None, prefetch.timestamp);
-    let token = claims.encode();
+    let token = claims.encode()?;
     let data =
-        abstract_data_to_database_timestamp_return(abstract_data, prefetch.timestamp, true, true);
+        abstract_data_to_database_timestamp_return(abstract_data, prefetch.timestamp, true, true)?;
 
     Ok(RouteResourceSnapshot {
         prefetch,
