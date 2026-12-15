@@ -1,10 +1,4 @@
-<template>
-  <v-list-item prepend-icon="mdi-archive-arrow-down" @click="setAsCover()">
-    <v-list-item-title class="wrap">Set as Cover</v-list-item-title>
-  </v-list-item>
-</template>
-
-<script lang="ts" setup>
+<script setup lang="ts">
 import { useRoute } from 'vue-router'
 import { useCollectionStore } from '@/store/collectionStore'
 import { useDataStore } from '@/store/dataStore'
@@ -13,49 +7,35 @@ import axios from 'axios'
 import { refreshAlbumMetadata } from '@utils/refreshAlbumMetadata'
 import { usePrefetchStore } from '@/store/prefetchStore'
 
+const props = defineProps<{ coverHash?: string }>()
 const route = useRoute()
-const isolationId = getIsolationIdByRoute(route)
-const collectionStore = useCollectionStore(isolationId)
-const dataStore = useDataStore(isolationId)
-const prefetchStore = usePrefetchStore(isolationId)
 
-const setAsCover = async () => {
-  if (collectionStore.selectedCount(prefetchStore.dataLength) !== 1) {
-    console.warn('Selection must contain exactly one item to set as cover.')
-    return
-  }
-
-  const coverIndex = collectionStore.singleSelectedIndex(prefetchStore.dataLength)
-  if (coverIndex === undefined) {
-    return
-  }
-
-  const data = dataStore.data.get(coverIndex)
-  const coverHash = data?.type === 'image' || data?.type === 'video' ? data.id : undefined
-  if (coverHash === undefined) {
-    return
-  }
-
+async function setAsCover() {
   const albumId = route.params.hash
+  if (typeof albumId !== 'string') return
 
-  if (typeof albumId !== 'string') {
-    return
+  // Only the level 3 batch action owns the selection. A direct level 4
+  // link may have no collection entry for the displayed media.
+  const isolationId = getIsolationIdByRoute(route)
+  const selection = props.coverHash === undefined ? useCollectionStore(isolationId) : undefined
+  let coverHash = props.coverHash
+  if (selection) {
+    const index = selection.singleSelectedIndex(usePrefetchStore(isolationId).dataLength)
+    if (index === undefined) return
+
+    const data = useDataStore(isolationId).data.get(index)
+    if (data?.type !== 'image' && data?.type !== 'video') return
+    coverHash = data.id
   }
 
-  await axios.put(
-    '/put/set_album_cover',
-    {
-      albumId: albumId,
-      coverHash: coverHash
-    },
-    {
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    }
-  )
-
+  await axios.put('/put/set_album_cover', { albumId, coverHash })
   await refreshAlbumMetadata(albumId)
-  collectionStore.editModeOn = false
+  if (selection) selection.editModeOn = false
 }
 </script>
+
+<template>
+  <v-list-item prepend-icon="mdi-archive-arrow-down" @click="setAsCover()">
+    <v-list-item-title class="wrap">Set as Cover</v-list-item-title>
+  </v-list-item>
+</template>
