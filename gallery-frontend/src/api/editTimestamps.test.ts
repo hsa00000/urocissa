@@ -1,8 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { parseTimestamp, previewTimestamp } from './editTimestamps'
+import { parseTimestamp, previewTimestamp, shiftInRange } from './editTimestamps'
 import { localFields, timestampFromFields } from '@/components/Modal/Timestamp/dateFields'
 
 describe('timestamp editing', () => {
+  it('checks UTC limits after applying offsets and shifting all pages', () => {
+    const minTimestamp = parseTimestamp('0001-01-01T00:00', 0)
+    const maxTimestamp = parseTimestamp('9999-12-31T23:59:59.999', 0)
+    expect(parseTimestamp('0001-01-01T00:00', 60)).toBeNaN()
+    expect(parseTimestamp('9999-12-31T23:59', -60)).toBeNaN()
+    expect(shiftInRange({ minTimestamp, maxTimestamp }, 0)).toBe(true)
+    expect(shiftInRange({ minTimestamp, maxTimestamp }, -1)).toBe(false)
+    expect(shiftInRange({ minTimestamp, maxTimestamp }, 1)).toBe(false)
+  })
   it('preserves milliseconds and explicit UTC offsets without browser timezone dependence', () => {
     expect(parseTimestamp('1970-01-01T08:00:00.123', 480)).toBe(123)
     expect(parseTimestamp('1969-12-31T23:59:59.999', 0)).toBe(-1)

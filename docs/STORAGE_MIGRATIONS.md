@@ -14,6 +14,10 @@ reindexing and video-to-image conversion preserve the override.
 
 ## Startup migration
 
+Acquire the OS exclusive lock on `db/migration.lock` before inspecting database
+versions or touching staging files. A second startup fails fast. The lock file
+stays on disk; the operating system releases ownership on exit, including crashes.
+
 1. Reject known newer numbered database files, and validate the current table if
    it already exists.
 2. Otherwise prefer V6 over V5. Unsupported unversioned/V4 files produce an error
@@ -48,6 +52,8 @@ exists. A candidate without its source is reported for investigation.
 
 - `POST /post/timestamp-preview`: resolve explicit/all-except selection from its
   immutable gallery snapshot; return the first 50 rows and an opaque token.
+  The client sends its resolved `locale`. Every page includes `minTimestamp`
+  and `maxTimestamp` over the entire snapshot (null for an empty selection).
   When sorting in Shift mode, `previousAnchor: {token, index}` identifies the
   original row. The response returns its new global `anchorIndex` only if the
   same slot generation, tree identity, filename and timestamp still match.
@@ -56,20 +62,27 @@ exists. A candidate without its source is reported for investigation.
 - `PUT /put/edit_timestamps`: submit token, mode, baseTimestamp, intervalMs, anchor.
 
 All endpoints require administrator authentication; writes also honor read-only
-mode. Previews expire after 15 minutes and at most eight are retained. Names use
-ASCII-case-insensitive natural numeric ordering with object-ID ties, not browser
-locale collation. Reorder redistributes the existing ascending timestamp multiset.
+mode. Previews expire after 15 minutes. At most eight are live, including up to
+two builders. Reserve a shared 768 MiB estimated row, filename and sort-buffer
+budget before copying rows. This is not an RSS limit. Sorting runs outside the
+tree lock with ICU4X numeric, primary-strength collation and object-ID ties.
+Browser and server ICU data versions may differ. Reorder redistributes the existing ascending timestamp multiset.
 Incremental uses the global (not page-local) position. Shift takes a global anchor
-index. Invalid timestamps and arithmetic overflow are rejected before writing.
+index. UTC results must fall within years 1–9999. Unchanged rows retain their
+inference/override state. An entirely unchanged batch consumes its token without
+writing records, touching album aggregates or invalidating the order.
 
 Submission revalidates preview lifetime, tree identity, slot generations,
 displayed filenames (last alias) and original timestamps.
 It uses the existing persistence-lock order, incorporates pending write-behind
 overlays, commits records and affected album aggregates in one durable transaction,
 then retires persisted overlays and publishes one in-memory order change.
-Existing covers are retained where valid. This gives atomic batch persistence,
-but a very large batch holds the tree write lock and a redb transaction until
-completion; million-item edit latency has not been benchmarked.
+Existing covers are retained where valid. Staging reads and writes frozen records
+outside the tree lock. The transaction acquires the tree write lock before commit
+and aborts if the tree identity, structure or write-behind edit revision changed.
+The lock spans commit and publication. Up to four changes use binary search and
+in-place moves (copy-on-write for a shared order). Larger edits prepare a merged
+order under a shared lock. Durable writers remain serialized by the persistence lock.
 
 The timezone picker displays a fixed GMT offset. City names are search hints,
 not historical named-zone/DST conversion. The editor refreshes collection

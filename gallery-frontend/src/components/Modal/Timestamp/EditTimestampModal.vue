@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, shallowRef } from 'vue'
 import { useDisplay } from 'vuetify'
+import axios from 'axios'
 import {
   editTimestamps,
   fetchTimestampPage,
+  formatTimestamp,
+  inTimestampRange,
+  shiftInRange,
   previewTimestamps,
   releaseTimestampPreview,
   type TimestampMode,
@@ -40,7 +44,7 @@ const saving = shallowRef(false)
 const error = shallowRef('')
 const busy = computed(() => loading.value || saving.value)
 let disposed = false
-let initialized = false
+let originalTimestamp: number | undefined
 
 const settings = computed<TimestampSettings>(() => ({
   mode: mode.value,
@@ -48,12 +52,17 @@ const settings = computed<TimestampSettings>(() => ({
   intervalMs: mode.value === 'incremental' ? Number(interval.value) * unit.value : 0,
   anchor: mode.value === 'shift' ? anchor.value?.index ?? null : null
 }))
-const invalidDate = computed(() => !Number.isSafeInteger(settings.value.baseTimestamp))
+const invalidDate = computed(() => {
+  const base = settings.value.baseTimestamp
+  if (!inTimestampRange(base)) return true
+  return mode.value === 'shift' && data.value !== null && anchor.value !== null &&
+    !shiftInRange(data.value, base - anchor.value.row.timestamp)
+})
 const invalidInterval = computed(() => {
   if (mode.value !== 'incremental') return false
   const { intervalMs, baseTimestamp } = settings.value
   const last = baseTimestamp + Math.max(0, (data.value?.total ?? 0) - 1) * intervalMs
-  return !Number.isSafeInteger(intervalMs) || intervalMs <= 0 || last > 253402300799999
+  return !Number.isSafeInteger(intervalMs) || intervalMs <= 0 || !inTimestampRange(last)
 })
 const valid = computed(() =>
   !busy.value && error.value === '' && (data.value?.total ?? 0) > 0 &&
@@ -91,9 +100,15 @@ async function prepare(order?: TimestampSort) {
       anchor.value = { index: result.anchorIndex, row: previous.row }
     }
     const first = result.rows[0]
-    if (first && (!initialized || single)) {
-      local.value = localFields(first.timestamp, offset.value)
-      initialized = true
+    if (first) {
+      if (originalTimestamp === undefined) {
+        local.value = localFields(first.timestamp, offset.value)
+      } else if (single && first.timestamp !== originalTimestamp) {
+        useMessageStore('mainId').info(
+          `Current timestamp changed to ${formatTimestamp(first.timestamp, offset.value)}. Your input was kept.`
+        )
+      }
+      originalTimestamp = first.timestamp
     }
     if (single && result.total !== 1) error.value = 'This item is no longer available.'
   } catch {
@@ -142,8 +157,10 @@ async function save() {
   try {
     await editTimestamps(data.value.token, settings.value)
     data.value = null // The server consumed the preview on commit.
-  } catch {
-    error.value = 'Could not save the changes. Reload the preview before retrying.'
+  } catch (cause) {
+    error.value = axios.isAxiosError(cause) && (!cause.response || cause.response.status >= 500)
+      ? 'Save could not be confirmed. Refresh the gallery and check the timestamps before retrying.'
+      : 'Could not save the changes. Reload the preview before retrying.'
     return
   } finally {
     saving.value = false

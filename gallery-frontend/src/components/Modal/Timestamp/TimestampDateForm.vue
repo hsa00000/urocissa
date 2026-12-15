@@ -51,6 +51,6 @@ function fillNow() {
     <template #selection="{ item }">{{ item.offsetLabel }}</template>
   </v-autocomplete>
   <v-alert v-if="invalid" type="error" variant="tonal" density="compact" class="mt-3">
-    Enter a valid date and time, including milliseconds (0–999).
+    Check the date and time. All results must be within UTC years 1–9999.
   </v-alert>
 </template>

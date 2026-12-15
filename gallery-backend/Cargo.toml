@@ -39,6 +39,8 @@ futures = "0.3.33"
 figment = { version = "0.10", features = ["json"] }
 image = "0.25.10"
 image_hasher = "3.1.1"
+icu_collator = "2.2"
+icu_locale_core = "2.2"
 jsonwebtoken = { version = "10.4.0", features = ["rust_crypto"] }
 kamadak-exif = "0.6.1"
 log = { version = "0.4.33", features = ["kv"] }

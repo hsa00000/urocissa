@@ -1,6 +1,12 @@
+use icu_collator::{
+    Collator, CollatorBorrowed, CollatorPreferences,
+    options::{CollatorOptions, Strength},
+    preferences::CollationNumericOrdering,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::public::db::tree::state::{CacheRecord, SlotRef, TargetSet, TreeState};
 use crate::public::db::tree::{TREE, VERSION_COUNT_TIMESTAMP};
@@ -13,6 +19,19 @@ use crate::router::{AppError, AppResult, ErrorKind, GuardResult};
 use rocket::serde::{Deserialize, Serialize, json::Json};
 
 const PAGE_SIZE: usize = 50;
+const MIN_TIMESTAMP: i64 = -62_135_596_800_000;
+const MAX_TIMESTAMP: i64 = 253_402_300_799_999;
+static OPEN: Semaphore = Semaphore::const_new(8);
+static BUILDERS: Semaphore = Semaphore::const_new(2);
+// Account for retained rows and transient sorting space, in KiB.
+static MEMORY: Semaphore = Semaphore::const_new(768 * 1024);
+
+fn reserve_memory(bytes: usize) -> AppResult<SemaphorePermit<'static>> {
+    let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+    MEMORY
+        .try_acquire_many(kib)
+        .map_err(|_| conflict("preview memory limit exceeded; select fewer items"))
+}
 const LIFETIME: Duration = Duration::from_mins(15);
 static PREVIEWS: LazyLock<Mutex<HashMap<String, Arc<Preview>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -28,6 +47,10 @@ pub struct Row {
 }
 
 struct Preview {
+    _slot: SemaphorePermit<'static>,
+    _memory: SemaphorePermit<'static>,
+    min_timestamp: Option<i64>,
+    max_timestamp: Option<i64>,
     created: Instant,
     identity_epoch: u64,
     rows: Vec<Row>,
@@ -41,6 +64,7 @@ pub struct PreviewRequest {
     sort_key: SortKey,
     descending: bool,
     previous_anchor: Option<PreviousAnchor>,
+    locale: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +83,8 @@ enum SortKey {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewPage {
+    min_timestamp: Option<i64>,
+    max_timestamp: Option<i64>,
     token: String,
     total: usize,
     page: usize,
@@ -90,6 +116,8 @@ fn page(token: String, preview: &Preview, page: usize) -> AppResult<Json<Preview
         return Err(conflict("invalid preview page"));
     }
     Ok(Json(PreviewPage {
+        min_timestamp: preview.min_timestamp,
+        max_timestamp: preview.max_timestamp,
         token,
         total: preview.rows.len(),
         anchor_index: None,
@@ -118,6 +146,15 @@ fn preview_filename<'a>(state: &'a TreeState, record: &'a CacheRecord) -> &'a st
         .unwrap_or(record.id.as_str())
 }
 
+fn resolve_anchor(anchor: &PreviousAnchor) -> AppResult<(u64, Row)> {
+    let original = get_preview(&anchor.token)?;
+    let row = original
+        .rows
+        .get(anchor.index)
+        .ok_or_else(|| conflict("invalid anchor"))?;
+    Ok((original.identity_epoch, row.clone()))
+}
+
 #[post("/post/timestamp-preview", data = "<request>")]
 pub async fn timestamp_preview(
     auth: GuardResult<GuardShare>,
@@ -129,17 +166,19 @@ pub async fn timestamp_preview(
     let request = request.into_inner();
     // A sorted index is meaningful only inside its original preview. Preserve
     // the selected identity, even if the row moves to a different page.
-    let previous = if let Some(anchor) = request.previous_anchor {
-        let original = get_preview(&anchor.token)?;
-        let row = original
-            .rows
-            .get(anchor.index)
-            .ok_or_else(|| conflict("invalid anchor"))?;
-        Some((original.identity_epoch, row.clone()))
-    } else {
-        None
-    };
+    let previous = request
+        .previous_anchor
+        .as_ref()
+        .map(resolve_anchor)
+        .transpose()?;
+    let builder = BUILDERS
+        .try_acquire()
+        .map_err(|_| conflict("preview builders busy"))?;
+    let permit = OPEN
+        .try_acquire()
+        .map_err(|_| conflict("too many open previews"))?;
     let (preview, anchor_index) = tokio::task::spawn_blocking(move || {
+        let _builder = builder;
         let selected = resolve_selection(request.timestamp, request.selection)?;
         let state = TREE
             .state
@@ -149,47 +188,48 @@ pub async fn timestamp_preview(
         {
             return Err(conflict("selection expired; refresh the gallery"));
         }
-        let mut rows = Vec::with_capacity(selected.len);
+        let scratch = reserve_memory(
+            selected
+                .len
+                .saturating_mul(size_of::<(Row, arrayvec::ArrayString<64>)>() + size_of::<i64>()),
+        )?;
+        let bytes = selected.targets.iter().try_fold(0usize, |total, slot| {
+            let record = state
+                .get(slot)
+                .ok_or_else(|| conflict("selection expired"))?;
+            Ok::<_, AppError>(
+                total
+                    .saturating_add(size_of::<Row>() + 16 + preview_filename(&state, record).len()),
+            )
+        })?;
+        let memory = reserve_memory(bytes)?;
+        let mut keyed = Vec::with_capacity(selected.len);
         for slot in selected.targets.iter() {
             let record = state
                 .get(slot)
                 .ok_or_else(|| conflict("selection expired"))?;
-            rows.push(Row {
-                slot,
-                filename: preview_filename(&state, record).to_owned(),
-                timestamp: record.timestamp,
-                reorder_timestamp: 0,
-            });
+            keyed.push((
+                Row {
+                    slot,
+                    filename: preview_filename(&state, record).to_owned(),
+                    timestamp: record.timestamp,
+                    reorder_timestamp: 0,
+                },
+                record.id,
+            ));
         }
-        rows.sort_unstable_by(|a, b| {
-            let ordering = match request.sort_key {
-                SortKey::Filename => natural_compare(&a.filename, &b.filename),
-                SortKey::Timestamp => a.timestamp.cmp(&b.timestamp),
-            };
-            let ordering = if request.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-            ordering.then_with(|| {
-                state
-                    .get(a.slot)
-                    .unwrap()
-                    .id
-                    .cmp(&state.get(b.slot).unwrap().id)
-            })
-        });
         let identity_epoch = state.identity_epoch();
         drop(state);
-        let mut timestamps = rows.iter().map(|row| row.timestamp).collect::<Vec<_>>();
-        match request.sort_key {
-            SortKey::Filename => timestamps.sort_unstable(),
-            SortKey::Timestamp if request.descending => timestamps.reverse(),
-            SortKey::Timestamp => {}
-        }
-        for (row, timestamp) in rows.iter_mut().zip(timestamps) {
-            row.reorder_timestamp = timestamp;
-        }
+        drop(selected);
+        let rows = sort_rows(
+            keyed,
+            request.sort_key,
+            request.descending,
+            request.locale.as_deref(),
+        )?;
+        let min_timestamp = rows.first().map(|row| row.reorder_timestamp);
+        let max_timestamp = rows.last().map(|row| row.reorder_timestamp);
+        drop(scratch);
         let anchor_index = previous.and_then(|(epoch, original)| {
             if epoch != identity_epoch {
                 return None;
@@ -201,6 +241,10 @@ pub async fn timestamp_preview(
             })
         });
         let preview = Preview {
+            _slot: permit,
+            _memory: memory,
+            min_timestamp,
+            max_timestamp,
             created: Instant::now(),
             identity_epoch,
             rows,
@@ -216,14 +260,47 @@ pub async fn timestamp_preview(
     Ok(result)
 }
 
+fn sort_rows(
+    mut keyed: Vec<(Row, arrayvec::ArrayString<64>)>,
+    key: SortKey,
+    descending: bool,
+    locale: Option<&str>,
+) -> AppResult<Vec<Row>> {
+    let collator = match key {
+        SortKey::Filename => Some(filename_collator(locale.unwrap_or("en"))?),
+        SortKey::Timestamp => None,
+    };
+    keyed.sort_unstable_by(|(a, aid), (b, bid)| {
+        let ordering = match &collator {
+            Some(collator) => collator.compare(&a.filename, &b.filename),
+            None => a.timestamp.cmp(&b.timestamp),
+        };
+        let ordering = if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        ordering.then_with(|| aid.cmp(bid))
+    });
+    let mut rows = Vec::with_capacity(keyed.len());
+    rows.extend(keyed.into_iter().map(|(row, _)| row));
+    let mut timestamps = rows.iter().map(|row| row.timestamp).collect::<Vec<_>>();
+    match key {
+        SortKey::Filename => timestamps.sort_unstable(),
+        SortKey::Timestamp if descending => timestamps.reverse(),
+        SortKey::Timestamp => {}
+    }
+    for (row, timestamp) in rows.iter_mut().zip(timestamps) {
+        row.reorder_timestamp = timestamp;
+    }
+    Ok(rows)
+}
+
 fn register_preview(token: String, preview: Preview) -> AppResult<()> {
     let mut previews = PREVIEWS
         .lock()
         .map_err(|_| conflict("preview unavailable"))?;
     previews.retain(|_, value| value.created.elapsed() < LIFETIME);
-    if previews.len() >= 8 {
-        return Err(conflict("too many open previews; close and retry later"));
-    }
     previews.insert(token.clone(), Arc::new(preview));
     drop(previews);
     // A browser that disappears without DELETE must not pin a large selection
@@ -261,6 +338,10 @@ pub fn timestamp_preview_page(
 #[delete("/delete/timestamp-preview?<token>")]
 pub fn delete_timestamp_preview(auth: GuardResult<GuardShare>, token: &str) -> AppResult<()> {
     require_admin(auth)?;
+    remove_preview(token)
+}
+
+fn remove_preview(token: &str) -> AppResult<()> {
     PREVIEWS
         .lock()
         .map_err(|_| conflict("preview unavailable"))?
@@ -308,7 +389,7 @@ fn timestamps(preview: &Preview, request: &EditRequest) -> AppResult<HashMap<Slo
         .rows
         .iter()
         .enumerate()
-        .map(|(index, row)| {
+        .filter_map(|(index, row)| {
             let value = match request.mode {
                 Mode::Reorder => Some(row.reorder_timestamp),
                 Mode::Uniform => Some(request.base_timestamp),
@@ -321,13 +402,15 @@ fn timestamps(preview: &Preview, request: &EditRequest) -> AppResult<HashMap<Slo
                     .checked_sub(anchor.unwrap().timestamp)
                     .and_then(|offset| row.timestamp.checked_add(offset)),
             }
-            .filter(|value| {
-                chrono::DateTime::from_timestamp_millis(*value).is_some()
-                    && value.unsigned_abs() <= 8_640_000_000_000_000
-            });
-            value
-                .map(|value| (row.slot, value))
-                .ok_or_else(|| AppError::new(ErrorKind::InvalidInput, "timestamp out of range"))
+            .filter(|value| (MIN_TIMESTAMP..=MAX_TIMESTAMP).contains(value));
+            if value == Some(row.timestamp) {
+                return None;
+            }
+            Some(
+                value.map(|value| (row.slot, value)).ok_or_else(|| {
+                    AppError::new(ErrorKind::InvalidInput, "timestamp out of range")
+                }),
+            )
         })
         .collect()
 }
@@ -343,7 +426,6 @@ pub async fn edit_timestamps(
     let request = request.into_inner();
     let preview = get_preview(&request.token)?;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let changes = timestamps(&preview, &request)?;
         let _persist = TREE
             .persistence_lock
             .lock()
@@ -351,12 +433,19 @@ pub async fn edit_timestamps(
         // Another request may have consumed or released the snapshot while this
         // request was queued, including an edit that kept the same time.
         get_preview(&request.token)?;
-        let mut state = TREE
+        let changes = timestamps(&preview, &request)?;
+        let state = TREE
             .state
-            .write()
+            .read()
             .map_err(|_| conflict("tree unavailable"))?;
         validate_preview(&state, &preview)?;
+        if changes.is_empty() {
+            return remove_preview(&request.token);
+        }
+        let revision = WRITE_BEHIND.edit_revision();
+        let epoch = state.structural_epoch();
         let changed_at = next_mutation_timestamp();
+        let order = state.timestamp_order(&changes);
         let mut albums = state.albums_with_timestamp_overrides(&changes, changed_at);
         for album in &mut albums {
             if let Some(slot) = state.find(album.object.id.as_str())
@@ -365,26 +454,6 @@ pub async fn edit_timestamps(
                 album.object.timestamp_override_ms = Some(*timestamp);
             }
         }
-        TREE.store
-            .write(|writer| -> anyhow::Result<()> {
-                for (slot, timestamp) in &changes {
-                    let id = state.get(*slot).unwrap().id;
-                    let durable = writer
-                        .get(id.as_str())?
-                        .map(crate::storage::store::RecordValue::into_value);
-                    let mut data = WRITE_BEHIND
-                        .logical_record_for_slot(Some(*slot), id.as_str(), durable)
-                        .ok_or_else(|| anyhow::anyhow!("object disappeared: {id}"))?;
-                    data.set_timestamp_override_ms(Some(*timestamp));
-                    data.touch_update_at(changed_at);
-                    writer.insert_at_owned(id.as_str(), data)?;
-                }
-                for album in &albums {
-                    writer.insert(&AbstractData::Album(album.clone()))?;
-                }
-                Ok(())
-            })
-            .map_err(internal)?;
         let targets = TargetSet::from_slot_refs(changes.keys().copied(), state.arena.capacity());
         let mut album_ids = albums
             .iter()
@@ -392,14 +461,46 @@ pub async fn edit_timestamps(
             .collect::<BTreeSet<_>>();
         // Selected albums can have pending AlbumReplace operations even when
         // none of their members were selected. Retire those persisted overlays too.
-        for slot in changes.keys() {
+        let mut records = Vec::with_capacity(changes.len());
+        for (slot, timestamp) in &changes {
             let id = state.get(*slot).unwrap().id;
+            records.push((id, *slot, *timestamp));
             if state.albums.contains_key(&id) {
                 album_ids.insert(id);
             }
         }
+        drop(state);
+        records.sort_unstable_by_key(|record| record.0);
+        // Stage in one uncommitted transaction without excluding gallery readers.
+        // Returning the guard keeps publication exclusive across redb commit.
+        let mut state = TREE.store.write(|writer| -> AppResult<_> {
+            for (id, slot, timestamp) in records {
+                let durable = writer.get_stored(id.as_str())?;
+                let mut data = WRITE_BEHIND
+                    .logical_stored_for_slot(slot, id.as_str(), durable)
+                    .ok_or_else(|| conflict("selected object disappeared"))?;
+                data.timestamp_override_ms = Some(timestamp);
+                let object = data.object_mut();
+                object.update_at = object.update_at.max(changed_at);
+                writer.insert_stored_at(id.as_str(), data)?;
+            }
+            for album in &albums {
+                writer.insert(&AbstractData::Album(album.clone()))?;
+            }
+            let state = TREE
+                .state
+                .write()
+                .map_err(|_| conflict("tree unavailable"))?;
+            if state.identity_epoch() != preview.identity_epoch
+                || state.structural_epoch() != epoch
+                || WRITE_BEHIND.edit_revision() != revision
+            {
+                return Err(conflict("gallery changed during timestamp edit; retry"));
+            }
+            Ok(state)
+        })?;
         WRITE_BEHIND.cancel_published_media(&targets, &album_ids);
-        state.publish_timestamp_overrides(&changes, albums, changed_at);
+        state.publish_timestamp_overrides(&changes, albums, changed_at, order);
         VERSION_COUNT_TIMESTAMP.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut previews) = PREVIEWS.lock() {
             previews.remove(&request.token);
@@ -425,33 +526,15 @@ fn validate_preview(state: &TreeState, preview: &Preview) -> AppResult<()> {
     Ok(())
 }
 
-/// Stable natural ordering without a locale-dependent frontend/backend disagreement.
-fn natural_compare(left: &str, right: &str) -> std::cmp::Ordering {
-    let (mut a, mut b) = (left.as_bytes(), right.as_bytes());
-    while !a.is_empty() && !b.is_empty() {
-        if a[0].is_ascii_digit() && b[0].is_ascii_digit() {
-            let al = a.iter().take_while(|byte| byte.is_ascii_digit()).count();
-            let bl = b.iter().take_while(|byte| byte.is_ascii_digit()).count();
-            let an = &a[..al];
-            let bn = &b[..bl];
-            let an = &an[an.iter().take_while(|byte| **byte == b'0').count()..];
-            let bn = &bn[bn.iter().take_while(|byte| **byte == b'0').count()..];
-            let order = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
-            if !order.is_eq() {
-                return order;
-            }
-            a = &a[al..];
-            b = &b[bl..];
-        } else {
-            let order = a[0].to_ascii_lowercase().cmp(&b[0].to_ascii_lowercase());
-            if !order.is_eq() {
-                return order;
-            }
-            a = &a[1..];
-            b = &b[1..];
-        }
-    }
-    a.len().cmp(&b.len())
+fn filename_collator(locale: &str) -> AppResult<CollatorBorrowed<'static>> {
+    let locale = locale
+        .parse::<icu_locale_core::Locale>()
+        .map_err(|_| AppError::new(ErrorKind::InvalidInput, "invalid sort locale"))?;
+    let mut prefs = CollatorPreferences::from(locale);
+    prefs.numeric_ordering = Some(CollationNumericOrdering::True);
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Primary);
+    Collator::try_new(prefs, options).map_err(|_| conflict("unsupported sort locale"))
 }
 
 #[cfg(test)]
@@ -486,6 +569,7 @@ mod tests {
             Ok(admin()),
             Ok(GuardReadOnlyMode),
             Json(PreviewRequest {
+                locale: None,
                 timestamp,
                 selection: SelectionDescriptor::AllExcept {
                     excluded_indices: vec![],
@@ -555,6 +639,68 @@ mod tests {
             return;
         };
         let first_slot = initialize_endpoint_fixture(root);
+        verify_unchanged().await;
+        verify_pending_and_rollback(first_slot).await;
+        verify_paged_reorder().await;
+    }
+
+    async fn verify_unchanged() {
+        // The isolated process has no other previews. Saturate admission and
+        // verify rejection before the (deliberately invalid) snapshot lookup.
+        let permits = OPEN.try_acquire_many(8).unwrap();
+        let result = timestamp_preview(
+            Ok(admin()),
+            Ok(GuardReadOnlyMode),
+            Json(PreviewRequest {
+                timestamp: -1,
+                selection: SelectionDescriptor::explicit(vec![0]),
+                sort_key: SortKey::Timestamp,
+                descending: false,
+                previous_anchor: None,
+                locale: None,
+            }),
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("too many open previews")
+        );
+        drop(permits);
+        let unchanged = preview_all(1234, SortKey::Timestamp).await;
+        let epoch = TREE.state.read().unwrap().structural_epoch();
+        edit_timestamps(
+            Ok(admin()),
+            Ok(GuardReadOnlyMode),
+            Json(EditRequest {
+                token: unchanged.token.clone(),
+                mode: Mode::Reorder,
+                base_timestamp: 0,
+                interval_ms: 0,
+                anchor: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(get_preview(&unchanged.token).is_err());
+        assert_eq!(TREE.state.read().unwrap().structural_epoch(), epoch);
+        assert_eq!(WRITE_BEHIND.status().pending_operations, 1);
+        assert_eq!(
+            TREE.store
+                .reader()
+                .unwrap()
+                .get("timestamp-first")
+                .unwrap()
+                .unwrap()
+                .into_value()
+                .timestamp_override_ms(),
+            None
+        );
+    }
+
+    async fn verify_pending_and_rollback(first_slot: SlotRef) {
         let request = |token: &str, base| {
             Json(EditRequest {
                 token: token.into(),
@@ -646,7 +792,6 @@ mod tests {
                 .timestamp,
             123
         );
-        verify_paged_reorder().await;
     }
 
     fn initialize_paged_fixture() {
@@ -702,6 +847,7 @@ mod tests {
             Ok(admin()),
             Ok(GuardReadOnlyMode),
             Json(PreviewRequest {
+                locale: Some("zh-TW".into()),
                 timestamp: 2345,
                 selection: SelectionDescriptor::AllExcept {
                     excluded_indices: vec![],
@@ -756,7 +902,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .into_value();
-            assert_eq!(photo.timestamp_override_ms(), Some(number));
+            assert_eq!(
+                photo.timestamp_override_ms(),
+                (number != 52).then_some(number)
+            );
             assert_eq!(photo.alias()[1].modified, 104 - number);
         }
     }
@@ -777,6 +926,10 @@ mod tests {
         let mut state = TreeState::from_records([record.clone()]);
         let slot = state.find(id.as_str()).unwrap();
         let preview = Preview {
+            _slot: OPEN.try_acquire().unwrap(),
+            _memory: reserve_memory(128).unwrap(),
+            min_timestamp: Some(0),
+            max_timestamp: Some(0),
             created: Instant::now(),
             identity_epoch: state.identity_epoch(),
             rows: vec![Row {
@@ -788,13 +941,17 @@ mod tests {
         };
         assert!(validate_preview(&state, &preview).is_ok());
         assert!(validate_preview(&TreeState::from_records([record]), &preview).is_err());
-        state.publish_timestamp_overrides(&HashMap::from([(slot, 123)]), vec![], 999);
+        state.publish_timestamp_overrides(&HashMap::from([(slot, 123)]), vec![], 999, None);
         assert!(validate_preview(&state, &preview).is_err());
         state.remove(slot);
         assert!(validate_preview(&state, &preview).is_err());
     }
     fn fixture() -> Preview {
         Preview {
+            _slot: OPEN.try_acquire().unwrap(),
+            _memory: reserve_memory(256).unwrap(),
+            min_timestamp: Some(1000),
+            max_timestamp: Some(5000),
             created: Instant::now(),
             identity_epoch: 1,
             rows: vec![
@@ -860,8 +1017,35 @@ mod tests {
     }
     #[test]
     fn filenames_sort_numerically_without_integer_overflow() {
+        let collator = filename_collator("en-US").unwrap();
+        let natural_compare = |a: &str, b: &str| collator.compare(a, b);
+        assert!(natural_compare("Été2", "ete02").is_eq());
+        assert!(
+            filename_collator("sv-SE")
+                .unwrap()
+                .compare("Ä", "Z")
+                .is_gt()
+        );
         assert!(natural_compare("IMG_2.jpg", "img_10.jpg").is_lt());
         assert!(natural_compare("a99999999999999999999", "a100000000000000000000").is_lt());
         assert!(natural_compare("photo02", "PHOTO2").is_eq());
+    }
+    #[test]
+    fn shift_rejects_outlying_rows_and_skips_zero_delta() {
+        let preview = fixture();
+        let mut request = EditRequest {
+            token: String::new(),
+            mode: Mode::Shift,
+            anchor: Some(0),
+            base_timestamp: 5000,
+            interval_ms: 0,
+        };
+        assert!(timestamps(&preview, &request).unwrap().is_empty());
+        request.base_timestamp = MIN_TIMESTAMP;
+        assert!(timestamps(&preview, &request).is_err());
+        request.anchor = Some(1);
+        request.base_timestamp = MAX_TIMESTAMP;
+        assert!(timestamps(&preview, &request).is_err());
+        assert!(reserve_memory(769 * 1024 * 1024).is_err());
     }
 }

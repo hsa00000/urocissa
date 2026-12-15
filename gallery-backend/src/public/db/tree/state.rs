@@ -2857,15 +2857,61 @@ impl TreeState {
         result
     }
 
+    /// Build the replacement order before taking the exclusive publication lock.
+    /// Small changes can instead move individual entries in place.
+    pub fn timestamp_order(&self, changes: &HashMap<SlotRef, i64>) -> Option<Vec<SlotRef>> {
+        if changes.len() <= 4 {
+            return None;
+        }
+        let mut additions: Vec<_> = changes
+            .iter()
+            .map(|(&slot, &time)| (slot, time, &self.get(slot).unwrap().id))
+            .collect();
+        additions.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(b.2)));
+        let mut additions = additions.into_iter().peekable();
+        let mut order = Vec::with_capacity(self.order.len());
+        for &slot in self.order.iter() {
+            if changes.contains_key(&slot) {
+                continue;
+            }
+            let existing = self.get(slot).unwrap();
+            while let Some((next, _, _)) = additions.next_if(|&(_, time, id)| {
+                time > existing.timestamp || (time == existing.timestamp && id < &existing.id)
+            }) {
+                order.push(next);
+            }
+            order.push(slot);
+        }
+        order.extend(additions.map(|(slot, _, _)| slot));
+        Some(order)
+    }
+
     pub fn publish_timestamp_overrides(
         &mut self,
         changes: &HashMap<SlotRef, i64>,
         albums: Vec<AlbumCombined>,
         changed_at: i64,
+        order: Option<Vec<SlotRef>>,
     ) {
+        if changes.is_empty() {
+            return;
+        }
         for (slot, timestamp) in changes {
+            if order.is_none() {
+                let position = self
+                    .order
+                    .binary_search_by(|probe| compare_slots(&self.arena, *probe, *slot))
+                    .unwrap();
+                Arc::make_mut(&mut self.order).remove(position);
+            }
             if let Some(record) = self.arena.get_mut(*slot) {
                 record.timestamp = *timestamp;
+            }
+            if order.is_none() {
+                let position = self
+                    .order
+                    .partition_point(|probe| compare_slots(&self.arena, *probe, *slot).is_lt());
+                Arc::make_mut(&mut self.order).insert(position, *slot);
             }
             if let Some(id) = self.get(*slot).map(|record| record.id)
                 && let Some(album) = self.albums.get_mut(&id)
@@ -2882,14 +2928,9 @@ impl TreeState {
             }
             self.albums.insert(album.object.id, album);
         }
-        let mut order = self
-            .order
-            .iter()
-            .copied()
-            .filter(|slot| !changes.contains_key(slot))
-            .collect();
-        sort_and_merge(&self.arena, &mut order, changes.keys().copied().collect());
-        self.order = Arc::new(order);
+        if let Some(order) = order {
+            self.order = Arc::new(order);
+        }
         self.bump_structural_epoch();
     }
 
@@ -3789,6 +3830,59 @@ mod tests {
         assert_eq!(aggregate.metadata.start_time, aggregate.metadata.end_time);
     }
 
+    fn check_timestamp_order(count: usize, edits: usize) {
+        let mut state = TreeState::with_record_capacity(count);
+        let slots: Vec<_> = (0..count)
+            .map(|index| {
+                state.arena.allocate(cache_record(
+                    &index.to_string(),
+                    i64::try_from(count - index).unwrap(),
+                ))
+            })
+            .collect();
+        let changes: HashMap<_, _> = slots
+            .iter()
+            .rev()
+            .take(edits)
+            .enumerate()
+            .map(|(index, slot)| (*slot, i64::try_from(count + index % 3).unwrap()))
+            .collect();
+        state.order = Arc::new(slots);
+        let original = state.order.as_ptr();
+        let start = std::time::Instant::now();
+        let order = state.timestamp_order(&changes);
+        let prepared = start.elapsed();
+        state.publish_timestamp_overrides(&changes, vec![], 1, order);
+        eprintln!(
+            "{count} slots, {edits} changes: prepare {prepared:?}, publish {:?}",
+            start.elapsed().saturating_sub(prepared)
+        );
+        if edits <= 4 {
+            assert_eq!(original, state.order.as_ptr());
+        }
+        assert_eq!(state.order.len(), count);
+        assert!(
+            state
+                .order
+                .windows(2)
+                .all(|pair| compare_slots(&state.arena, pair[0], pair[1]).is_lt())
+        );
+    }
+
+    #[test]
+    fn timestamp_order_moves_small_edits_in_place_and_merges_ties() {
+        for changed in [1, 4, 5, 20, 100] {
+            check_timestamp_order(100, changed);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual million-slot timestamp order diagnostic"]
+    fn million_slot_timestamp_order() {
+        check_timestamp_order(1_000_000, 1);
+        check_timestamp_order(1_000_000, 1_000_000);
+    }
+
     #[test]
     fn timestamp_batch_prepares_aggregates_then_publishes_one_order_change() {
         let album_id = ArrayString::<64>::from("timestamp-album").unwrap();
@@ -3826,7 +3920,8 @@ mod tests {
         assert_eq!(albums[0].metadata.end_time, Some(300));
         assert_eq!(albums[0].metadata.cover, Some(first_id));
         assert_eq!(albums[0].metadata.item_count, 2);
-        state.publish_timestamp_overrides(&changes, albums, 999);
+        let order = state.timestamp_order(&changes);
+        state.publish_timestamp_overrides(&changes, albums, 999, order);
         assert_ne!(state.structural_epoch(), epoch);
         assert_eq!(state.find("first"), Some(first));
         let first_position = state.order.iter().position(|slot| *slot == first).unwrap();

@@ -28,6 +28,16 @@ pub fn prepare_storage() -> Result<()> {
 pub(crate) fn prepare_storage_at(db_dir: &Path) -> Result<()> {
     fs::create_dir_all(db_dir)
         .with_context(|| format!("failed to create database directory {}", db_dir.display()))?;
+    // Keep the inode stable: unlinking the lock would let another process lock
+    // a different file while we still own the staging path.
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db_dir.join("migration.lock"))?;
+    lock.try_lock()
+        .context("cannot acquire database migration lock")?;
     for entry in fs::read_dir(db_dir)? {
         let name = entry?.file_name();
         if let Some(version) = name
@@ -287,6 +297,32 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn concurrent_startup_cannot_remove_live_staging_file() -> Result<()> {
+        const ROOT: &str = "UROCISSA_MIGRATION_LOCK_TEST";
+        if let Some(root) = env::var_os(ROOT) {
+            let error = prepare_storage_at(Path::new(&root)).unwrap_err();
+            assert!(error.to_string().contains("migration lock"));
+            return Ok(());
+        }
+        let dir = tempdir()?;
+        let lock = fs::File::create(dir.path().join("migration.lock"))?;
+        lock.try_lock()?;
+        let staging = dir.path().join(MIGRATING_DB_NAME);
+        fs::write(dir.path().join(V5_DB_NAME), [])?;
+        fs::write(&staging, b"live")?;
+        let status = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::migration::tests::concurrent_startup_cannot_remove_live_staging_file",
+            ])
+            .env(ROOT, dir.path())
+            .status()?;
+        assert!(status.success());
+        assert_eq!(fs::read(staging)?, b"live");
+        Ok(())
+    }
 
     #[test]
     fn migrates_real_v6_table_preserving_all_three_record_kinds() -> Result<()> {

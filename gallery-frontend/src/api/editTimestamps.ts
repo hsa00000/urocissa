@@ -2,6 +2,19 @@ import axios from 'axios'
 import type { TimestampContext } from '@/store/modalStore'
 
 export const TIMESTAMP_PAGE_SIZE = 50
+const MIN_TIMESTAMP = -62135596800000
+const MAX_TIMESTAMP = 253402300799999
+
+export function inTimestampRange(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= MIN_TIMESTAMP && value <= MAX_TIMESTAMP
+}
+
+export function shiftInRange(
+  page: Pick<TimestampPage, 'minTimestamp' | 'maxTimestamp'>, delta: number
+): boolean {
+  return page.minTimestamp !== null && page.maxTimestamp !== null &&
+    inTimestampRange(page.minTimestamp + delta) && inTimestampRange(page.maxTimestamp + delta)
+}
 export interface TimestampSort {
   key: 'filename' | 'timestamp'
   order: 'asc' | 'desc'
@@ -13,6 +26,8 @@ export interface TimestampRow {
   reorderTimestamp: number
 }
 export interface TimestampPage {
+  minTimestamp: number | null
+  maxTimestamp: number | null
   token: string
   total: number
   page: number
@@ -34,6 +49,7 @@ export async function previewTimestamps(
     timestamp: context.timestamp,
     selection: context.selection,
     sortKey: sort.key,
+    locale: new Intl.Collator().resolvedOptions().locale,
     descending: sort.order === 'desc',
     previousAnchor
   }, { timeout: 120_000 })
@@ -49,7 +65,8 @@ export async function releaseTimestampPreview(token: string) {
   await axios.delete('/delete/timestamp-preview', { params: { token }, timeout: 5_000 })
 }
 export async function editTimestamps(token: string, settings: TimestampSettings) {
-  await axios.put('/put/edit_timestamps', { token, ...settings }, { timeout: 300_000 })
+  // A local timeout cannot cancel a running database transaction.
+  await axios.put('/put/edit_timestamps', { token, ...settings }, { timeout: 0 })
 }
 
 export function previewTimestamp(
@@ -79,5 +96,6 @@ export function parseTimestamp(local: string, offset: number): number {
   const canonical = new Date(utc).toISOString().slice(0, 23)
   // Compare the supplied components rather than accepting Date's overflow normalization.
   if (canonical !== normalized || !Number.isInteger(offset) || offset < -720 || offset > 840) return NaN
-  return utc - offset * 60_000
+  const timestamp = utc - offset * 60_000
+  return inTimestampRange(timestamp) ? timestamp : NaN
 }

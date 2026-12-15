@@ -445,6 +445,7 @@ fn merge_flag_delta(existing: &mut Option<bool>, next: Option<bool>) {
 
 #[derive(Debug)]
 struct DirtyState {
+    edit_revision: u64,
     active: DirtyBatch,
     flushing: Option<Arc<DirtyBatch>>,
     reserved_bytes: usize,
@@ -468,6 +469,7 @@ impl Default for DirtyState {
     fn default() -> Self {
         Self {
             active: DirtyBatch::new(1),
+            edit_revision: 0,
             flushing: None,
             reserved_bytes: 0,
             next_sequence: 2,
@@ -583,6 +585,7 @@ impl DirtyDeltaStore {
         let mut state = self.state.lock().unwrap();
         state.reserved_bytes = state.reserved_bytes.saturating_sub(reserved_bytes);
         state.active.push(operation);
+        state.edit_revision = state.edit_revision.wrapping_add(1);
         let should_flush = state.active.bytes >= soft_limit;
         drop(state);
         if should_flush {
@@ -769,6 +772,26 @@ impl DirtyDeltaStore {
         let slot_ref = state_guard.find(id);
         drop(state_guard);
         self.logical_record_for_slot(slot_ref, id, durable)
+    }
+
+    /// Capture while holding the tree lock. Rotation and flush do not introduce
+    /// new user edits; an enqueue during optimistic staging must abort publication.
+    pub fn edit_revision(&self) -> u64 {
+        self.state.lock().unwrap().edit_revision
+    }
+
+    pub fn logical_stored_for_slot(
+        &self,
+        slot: crate::public::db::tree::state::SlotRef,
+        id: &str,
+        mut record: Option<StoredRecord>,
+    ) -> Option<StoredRecord> {
+        let dirty = self.state.lock().ok()?;
+        if let Some(batch) = &dirty.flushing {
+            apply_stored_overlay(&mut record, Some(slot), id, &batch.operations);
+        }
+        apply_stored_overlay(&mut record, Some(slot), id, &dirty.active.operations);
+        record
     }
 
     pub fn logical_record_for_slot(
