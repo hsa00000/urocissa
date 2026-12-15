@@ -1,40 +1,41 @@
-<template>
-  <img
-    :key="index"
-    v-if="abstractData?.type === 'image' && imgStore.imgOriginal.get(index)"
-    :src="imgStore.imgOriginal.get(index)"
-    :style="{
-      width: `${abstractData?.width}px`,
-      height: `${abstractData?.height}px`,
-      maxWidth: isVertical ? '100cqh' : '100%',
-      maxHeight: isVertical ? '100cqw' : '100%',
-      objectFit: 'scale-down',
-      transform: `rotate(${-(editStore.rotationCounts.get(abstractData?.id ?? '') ?? 0) * 90}deg)`,
-      transition: 'transform 0.3s ease'
-    }"
-  />
-</template>
-
 <script setup lang="ts">
+import { computed, shallowRef } from 'vue'
 import { useImgStore } from '@/store/imgStore'
-import { useEditStore } from '@/store/editStore'
-import { EnrichedUnifiedData, IsolationId } from '@type/types'
-import { computed } from 'vue'
+import { useViewerImage } from '@/script/hook/useViewerImage'
+import type { GalleryImage, IsolationId } from '@type/types'
+import ImageViewport from './ImageViewport.vue'
 
 const props = defineProps<{
   isolationId: IsolationId
   index: number
-  abstractData: EnrichedUnifiedData
+  abstractData: GalleryImage
 }>()
-
+const emit = defineEmits<{ lock: [active: boolean] }>()
 const imgStore = useImgStore(props.isolationId)
-const editStore = useEditStore('mainId')
-
-const isVertical = computed(() => {
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  const rotationCount = editStore.rotationCounts.get(props.abstractData?.id ?? '') ?? 0
-  // If count is odd (1, 3, 5...), it is 90 or 270 degrees
-  return Math.abs(rotationCount % 2) === 1
-})
-
+const zoomed = shallowRef(false)
+const { url, failed, retry } = useViewerImage(
+  props.isolationId, () => zoomed.value ? props.abstractData : undefined
+)
+const src = computed(() => url.value ?? imgStore.imgOriginal.get(props.index))
 </script>
+
+<template>
+  <v-sheet color="transparent" class="w-100 h-100 position-relative">
+    <ImageViewport
+      v-if="src"
+      :first="{ image: abstractData, src }"
+      @zoom="zoomed = $event"
+      @lock="emit('lock', $event)"
+    />
+    <v-btn
+      v-if="failed"
+      class="position-absolute bottom-0 left-0 ma-2"
+      variant="tonal"
+      size="small"
+      prepend-icon="mdi-refresh"
+      @click.stop="retry"
+    >
+      Preview · Retry original
+    </v-btn>
+  </v-sheet>
+</template>

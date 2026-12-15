@@ -1,32 +1,10 @@
-<template>
-  <v-toolbar class="bg-surface">
-    <LeaveEdit />
-    <v-card
-      variant="flat"
-      class="w-100"
-      :title="`${collectionStore.selectedCount(prefetchStore.dataLength)} items`"
-    >
-    </v-card>
-    <v-spacer></v-spacer>
-    <SelectInverse :isolation-id="isolationId" />
-    <SelectAll
-      v-if="
-        prefetchStore.dataLength === 0 ||
-        prefetchStore.dataLength !== collectionStore.selectedCount(prefetchStore.dataLength)
-      "
-      :isolation-id="isolationId"
-    />
-    <SelectClear v-else :isolation-id="isolationId" />
-    <BtnDownload :index-list="selection" />
-  </v-toolbar>
-</template>
-
-<script lang="ts" setup>
+<script setup lang="ts">
 import { useCollectionStore } from '@/store/collectionStore'
 import { usePrefetchStore } from '@/store/prefetchStore'
 import BtnDownload from '@Menu/MenuButton/BtnDownload.vue'
 import { useRoute } from 'vue-router'
 import { getIsolationIdByRoute } from '@utils/getter'
+import BtnCompare from '@Menu/MenuButton/BtnCompare.vue'
 import LeaveEdit from '@Menu/MenuButton/BtnLeaveEdit.vue'
 import SelectAll from '@Menu/MenuButton/BtnSelectAll.vue'
 import SelectClear from '@Menu/MenuButton/BtnSelectClear.vue'
@@ -39,3 +17,27 @@ const selection = computed(() => collectionStore.descriptor())
 
 const prefetchStore = usePrefetchStore(isolationId)
 </script>
+
+<template>
+  <v-toolbar class="bg-surface">
+    <LeaveEdit />
+    <v-card
+      variant="flat"
+      class="w-100"
+      :title="`${collectionStore.selectedCount(prefetchStore.dataLength)} items`"
+    >
+    </v-card>
+    <v-spacer></v-spacer>
+    <BtnCompare :isolation-id="isolationId" />
+    <SelectInverse :isolation-id="isolationId" />
+    <SelectAll
+      v-if="
+        prefetchStore.dataLength === 0 ||
+        prefetchStore.dataLength !== collectionStore.selectedCount(prefetchStore.dataLength)
+      "
+      :isolation-id="isolationId"
+    />
+    <SelectClear v-else :isolation-id="isolationId" />
+    <BtnDownload :index-list="selection" />
+  </v-toolbar>
+</template>
