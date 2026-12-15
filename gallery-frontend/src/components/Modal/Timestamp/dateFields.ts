@@ -36,7 +36,7 @@ export function timestampFromFields(input: LocalFields, offset: number): number 
   return parseTimestamp(`${year}-${month}-${day}T${hour}:${minute}:${second}.${ms}`, offset)
 }
 
-function offsetLabel(offset: number) {
+export function offsetLabel(offset: number) {
   if (offset === 0) return 'GMT'
   const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')
   const minutes = String(Math.abs(offset) % 60).padStart(2, '0')

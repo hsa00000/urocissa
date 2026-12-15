@@ -23,7 +23,7 @@ import { useMessageStore } from '@/store/messageStore'
 import { useModalStore } from '@/store/modalStore'
 import { useRouteResourceStore } from '@/store/routeResourceStore'
 import { tryWithMessageStore } from '@/script/utils/try_catch'
-import { localFields, timestampFromFields } from './dateFields'
+import { localFields, offsetLabel, timestampFromFields } from './dateFields'
 import TimestampPreviewTable from './TimestampPreviewTable.vue'
 import TimestampSettingsPanel from './TimestampSettingsPanel.vue'
 
@@ -42,16 +42,21 @@ const data = shallowRef<TimestampPage | null>(null)
 const loading = shallowRef(false)
 const saving = shallowRef(false)
 const error = shallowRef('')
+const clearing = shallowRef(false)
+const manualCount = computed(() => data.value?.manualCount ?? 0)
+const firstRow = computed(() => data.value?.rows[0])
 const busy = computed(() => loading.value || saving.value)
 let disposed = false
 let originalTimestamp: number | undefined
 
-const settings = computed<TimestampSettings>(() => ({
+const settings = computed<TimestampSettings>(() => clearing.value ? {
+  mode: 'clear', baseTimestamp: 0, intervalMs: 0, anchor: null
+} : {
   mode: mode.value,
   baseTimestamp: mode.value === 'reorder' ? 0 : timestampFromFields(local.value, offset.value),
   intervalMs: mode.value === 'incremental' ? Number(interval.value) * unit.value : 0,
   anchor: mode.value === 'shift' ? anchor.value?.index ?? null : null
-}))
+})
 const invalidDate = computed(() => {
   const base = settings.value.baseTimestamp
   if (!inTimestampRange(base)) return true
@@ -64,10 +69,11 @@ const invalidInterval = computed(() => {
   const last = baseTimestamp + Math.max(0, (data.value?.total ?? 0) - 1) * intervalMs
   return !Number.isSafeInteger(intervalMs) || intervalMs <= 0 || !inTimestampRange(last)
 })
-const valid = computed(() =>
-  !busy.value && error.value === '' && (data.value?.total ?? 0) > 0 &&
-  !invalidDate.value && !invalidInterval.value && (mode.value !== 'shift' || anchor.value !== null)
-)
+const valid = computed(() => {
+  if (busy.value || error.value !== '' || (data.value?.total ?? 0) === 0) return false
+  if (clearing.value) return manualCount.value > 0
+  return !invalidDate.value && !invalidInterval.value && (mode.value !== 'shift' || anchor.value !== null)
+})
 
 async function release(token: string) {
   try {
@@ -96,6 +102,7 @@ async function prepare(order?: TimestampSort) {
       return
     }
     data.value = result
+    if (result.manualCount === 0) clearing.value = false
     if (previous && typeof result.anchorIndex === 'number') {
       anchor.value = { index: result.anchorIndex, row: previous.row }
     }
@@ -166,7 +173,9 @@ async function save() {
     saving.value = false
   }
   refreshGallery()
-  useMessageStore('mainId').success(single ? 'Timestamp updated.' : 'Timestamps updated.')
+  useMessageStore('mainId').success(clearing.value
+    ? (single ? 'Manual timestamp removed.' : 'Manual timestamps removed.')
+    : (single ? 'Timestamp updated.' : 'Timestamps updated.'))
   modal.timestampContext = null
 }
 
@@ -212,7 +221,33 @@ onBeforeUnmount(() => {
             />
           </v-col>
           <v-col cols="12" :md="single ? 12 : 5" :class="{ 'pl-md-3 pt-4 pt-md-0': !single }">
+            <v-checkbox
+              v-if="manualCount > 0"
+              v-model="clearing"
+              :disabled="busy"
+              :label="single ? 'Remove manual timestamp' : 'Remove manual timestamps'"
+              color="error"
+              density="compact"
+              hide-details
+              class="mb-2"
+            />
+            <v-alert v-if="clearing && data" type="error" variant="tonal" density="compact">
+              <template v-if="single && firstRow && firstRow.automaticTimestamp !== null">
+                This will restore the automatic time ({{ offsetLabel(offset) }}).
+                <v-sheet color="transparent" class="mt-2 text-body-small">
+                  Current: {{ formatTimestamp(firstRow.timestamp, offset) }}
+                </v-sheet>
+                <v-sheet color="transparent" class="text-body-small font-weight-medium">
+                  Restored: {{ formatTimestamp(firstRow.automaticTimestamp, offset) }}
+                </v-sheet>
+              </template>
+              <template v-else>
+                This will restore automatic times for {{ manualCount }} of {{ data.total }} selected items.
+                <template v-if="manualCount < data.total">Other items will stay unchanged.</template>
+              </template>
+            </v-alert>
             <TimestampSettingsPanel
+              v-else-if="!clearing"
               v-model:local="local"
               v-model:offset="offset"
               v-model:mode="mode"
@@ -232,7 +267,16 @@ onBeforeUnmount(() => {
         <v-btn v-if="error" variant="text" :disabled="busy" @click="prepare()">Reload preview</v-btn>
         <v-spacer />
         <v-btn variant="text" class="text-label-large" :disabled="saving" @click="modal.timestampContext = null">Cancel</v-btn>
-        <v-btn variant="text" class="text-label-large" :disabled="!valid" :loading="saving" @click="save">OK</v-btn>
+        <v-btn
+          variant="text"
+          class="text-label-large"
+          :color="clearing ? 'error' : undefined"
+          :disabled="!valid"
+          :loading="saving"
+          @click="save"
+        >
+          {{ clearing ? 'Remove' : 'OK' }}
+        </v-btn>
       </template>
     </v-card>
   </v-dialog>

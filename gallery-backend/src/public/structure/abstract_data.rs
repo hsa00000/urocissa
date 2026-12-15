@@ -503,9 +503,11 @@ impl AbstractData {
     /// Compute timestamp for sorting based on priority list
     /// Checks fields in order: `DateTimeOriginal`, filename, `scan_time`, modified, random
     pub fn compute_timestamp(&self, priority_list: &[&str]) -> i64 {
-        if let Some(timestamp) = self.timestamp_override_ms() {
-            return timestamp;
-        }
+        self.timestamp_override_ms()
+            .unwrap_or_else(|| self.inferred_timestamp(priority_list))
+    }
+
+    pub fn inferred_timestamp(&self, priority_list: &[&str]) -> i64 {
         if let AbstractData::Album(alb) = self {
             return alb.metadata.created_time;
         }
@@ -541,11 +543,11 @@ impl AbstractData {
                         }
                     }
 
-                    if let Some(datetime) = max_time {
-                        return chrono::Local
-                            .from_local_datetime(&datetime)
-                            .unwrap()
-                            .timestamp_millis();
+                    if let Some(datetime) = max_time
+                        && let Some(local_dt) =
+                            chrono::Local.from_local_datetime(&datetime).single()
+                    {
+                        return local_dt.timestamp_millis();
                     }
                 }
                 "scan_time" => {

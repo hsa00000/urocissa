@@ -89,7 +89,7 @@ function rowProps({ item }: { item: TimestampRow & { index: number } }) {
       :disable-sort="disabled"
       density="compact"
       fixed-header
-      height="400"
+      :height="xs ? 'min(400px, 35vh)' : 400"
       must-sort
       no-data-text="No selected items."
       @update:sort-by="changeSort"
@@ -103,7 +103,14 @@ function rowProps({ item }: { item: TimestampRow & { index: number } }) {
         <time class="text-medium-emphasis">{{ item.before[0] }}<br />{{ item.before[1] }}</time>
       </template>
       <template #[`item.newTimestamp`]="{ item }">
-        <time class="font-weight-medium">{{ item.after[0] }}<br />{{ item.after[1] }}</time>
+        <v-sheet
+          v-if="settings.mode === 'clear' && item.automaticTimestamp === null"
+          color="transparent"
+          class="text-medium-emphasis"
+        >
+          Unchanged
+        </v-sheet>
+        <time v-else class="font-weight-medium">{{ item.after[0] }}<br />{{ item.after[1] }}</time>
       </template>
       <template #bottom>
         <v-sheet color="transparent" class="d-flex align-center justify-end pa-2 text-label-large">

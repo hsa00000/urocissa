@@ -19,13 +19,16 @@ export interface TimestampSort {
   key: 'filename' | 'timestamp'
   order: 'asc' | 'desc'
 }
-export type TimestampMode = 'reorder' | 'uniform' | 'incremental' | 'shift'
+export type TimestampMode = 'reorder' | 'uniform' | 'incremental' | 'shift' | 'clear'
 export interface TimestampRow {
   filename: string
   timestamp: number
   reorderTimestamp: number
+  // Null means this item already uses its automatic timestamp.
+  automaticTimestamp: number | null
 }
 export interface TimestampPage {
+  manualCount: number
   minTimestamp: number | null
   maxTimestamp: number | null
   token: string
@@ -73,6 +76,7 @@ export function previewTimestamp(
   row: TimestampRow, index: number, settings: TimestampSettings, anchorTimestamp: number | null
 ): number {
   switch (settings.mode) {
+    case 'clear': return row.automaticTimestamp ?? row.timestamp
     case 'reorder': return row.reorderTimestamp
     case 'uniform': return settings.baseTimestamp
     case 'incremental': return settings.baseTimestamp + index * settings.intervalMs

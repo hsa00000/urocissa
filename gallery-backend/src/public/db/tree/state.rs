@@ -1756,6 +1756,8 @@ pub struct QueryIndexes {
     pub albums: HashMap<ArrayString<64>, OrdinalSet>,
     album_membership_count: CompactMembershipCounts,
     extensions: ExtensionInterner,
+    // Keep automatic times only for manually dated items, outside the fixed-size arena.
+    automatic_timestamps: HashMap<u32, i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1791,7 +1793,8 @@ impl QueryIndexes {
         let facet_bytes = self.tags.estimated_dynamic_bytes()
             + self.makes.estimated_dynamic_bytes()
             + self.models.estimated_dynamic_bytes()
-            + self.extensions.estimated_dynamic_bytes();
+            + self.extensions.estimated_dynamic_bytes()
+            + hash_map_allocation_bytes::<u32, i64>(self.automatic_timestamps.capacity());
         let album_bytes =
             hash_map_allocation_bytes::<ArrayString<64>, OrdinalSet>(self.albums.capacity())
                 + self
@@ -1810,7 +1813,21 @@ impl QueryIndexes {
         self.album_membership_count.ensure_ordinal(ordinal);
     }
 
+    pub fn automatic_timestamp(&self, ordinal: u32) -> Option<i64> {
+        self.automatic_timestamps.get(&ordinal).copied()
+    }
+
+    fn index_manual_timestamp(&mut self, ordinal: u32, data: &AbstractData) {
+        if data.timestamp_override_ms().is_some() {
+            self.automatic_timestamps.insert(
+                ordinal,
+                data.inferred_timestamp(crate::public::constant::DEFAULT_PRIORITY_LIST),
+            );
+        }
+    }
+
     fn insert_record(&mut self, ordinal: u32, data: &AbstractData, universe: usize) {
+        self.index_manual_timestamp(ordinal, data);
         self.ensure_ordinal(ordinal);
         let (object, tags, exif, albums) = match data {
             AbstractData::Image(image) => (
@@ -1858,6 +1875,7 @@ impl QueryIndexes {
 
     #[cfg(all(test, feature = "performance-test"))]
     fn insert_record_legacy(&mut self, ordinal: u32, data: &AbstractData, universe: usize) {
+        self.index_manual_timestamp(ordinal, data);
         self.ensure_ordinal(ordinal);
         self.favorite.set(ordinal, object_flags(data).0);
         self.archived.set(ordinal, object_flags(data).1);
@@ -1892,6 +1910,7 @@ impl QueryIndexes {
 
     #[cfg(test)]
     fn remove_record(&mut self, ordinal: u32, universe: usize) {
+        self.automatic_timestamps.remove(&ordinal);
         self.favorite.set(ordinal, false);
         self.archived.set(ordinal, false);
         self.trashed.set(ordinal, false);
@@ -1909,6 +1928,7 @@ impl QueryIndexes {
 
     fn remove_targets(&mut self, targets: &OrdinalSet, universe: usize) {
         for ordinal in targets.iter() {
+            self.automatic_timestamps.remove(&ordinal);
             self.favorite.set(ordinal, false);
             self.archived.set(ordinal, false);
             self.trashed.set(ordinal, false);
@@ -2892,6 +2912,7 @@ impl TreeState {
         albums: Vec<AlbumCombined>,
         changed_at: i64,
         order: Option<Vec<SlotRef>>,
+        clear: bool,
     ) {
         if changes.is_empty() {
             return;
@@ -2905,6 +2926,14 @@ impl TreeState {
                 Arc::make_mut(&mut self.order).remove(position);
             }
             if let Some(record) = self.arena.get_mut(*slot) {
+                if clear {
+                    self.query.automatic_timestamps.remove(&slot.index());
+                } else {
+                    self.query
+                        .automatic_timestamps
+                        .entry(slot.index())
+                        .or_insert(record.timestamp);
+                }
                 record.timestamp = *timestamp;
             }
             if order.is_none() {
@@ -2916,7 +2945,7 @@ impl TreeState {
             if let Some(id) = self.get(*slot).map(|record| record.id)
                 && let Some(album) = self.albums.get_mut(&id)
             {
-                album.object.timestamp_override_ms = Some(*timestamp);
+                album.object.timestamp_override_ms = (!clear).then_some(*timestamp);
                 album.object.touch_update_at(changed_at);
             }
         }
@@ -2924,7 +2953,7 @@ impl TreeState {
             if let Some(slot) = self.find(album.object.id.as_str())
                 && let Some(timestamp) = changes.get(&slot)
             {
-                album.object.timestamp_override_ms = Some(*timestamp);
+                album.object.timestamp_override_ms = (!clear).then_some(*timestamp);
             }
             self.albums.insert(album.object.id, album);
         }
@@ -3852,7 +3881,7 @@ mod tests {
         let start = std::time::Instant::now();
         let order = state.timestamp_order(&changes);
         let prepared = start.elapsed();
-        state.publish_timestamp_overrides(&changes, vec![], 1, order);
+        state.publish_timestamp_overrides(&changes, vec![], 1, order, false);
         eprintln!(
             "{count} slots, {edits} changes: prepare {prepared:?}, publish {:?}",
             start.elapsed().saturating_sub(prepared)
@@ -3910,6 +3939,7 @@ mod tests {
         let mut state = TreeState::from_records(records);
         let first = state.find("first").unwrap();
         let second = state.find("second").unwrap();
+        assert_eq!(state.query.automatic_timestamp(first.index()), Some(0));
         let epoch = state.structural_epoch();
         let changes = HashMap::from([(first, 300), (second, -10)]);
         let albums = state.albums_with_timestamp_overrides(&changes, 999);
@@ -3921,13 +3951,29 @@ mod tests {
         assert_eq!(albums[0].metadata.cover, Some(first_id));
         assert_eq!(albums[0].metadata.item_count, 2);
         let order = state.timestamp_order(&changes);
-        state.publish_timestamp_overrides(&changes, albums, 999, order);
+        state.publish_timestamp_overrides(&changes, albums, 999, order, false);
         assert_ne!(state.structural_epoch(), epoch);
         assert_eq!(state.find("first"), Some(first));
         let first_position = state.order.iter().position(|slot| *slot == first).unwrap();
         let second_position = state.order.iter().position(|slot| *slot == second).unwrap();
         assert!(first_position < second_position);
         assert_eq!(state.albums[&album_id].metadata.end_time, Some(300));
+
+        let album = state.find(album_id.as_str()).unwrap();
+        state.publish_timestamp_overrides(
+            &HashMap::from([(album, 555)]),
+            vec![],
+            1000,
+            None,
+            false,
+        );
+        let restore = HashMap::from([(album, 0), (first, 0), (second, 0)]);
+        let albums = state.albums_with_timestamp_overrides(&restore, 1001);
+        state.publish_timestamp_overrides(&restore, albums, 1001, None, true);
+        assert_eq!(state.albums[&album_id].object.timestamp_override_ms, None);
+        assert_eq!(state.albums[&album_id].metadata.end_time, Some(0));
+        assert_eq!(state.query.automatic_timestamp(first.index()), None);
+        assert_eq!(state.query.automatic_timestamp(album.index()), None);
     }
 
     #[test]
