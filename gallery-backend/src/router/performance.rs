@@ -621,8 +621,12 @@ mod enabled {
             .map_or((0, TreeMemoryUsage::default()), |value| {
                 (value.len(), value.memory_usage())
             });
-        let database_bytes = std::fs::metadata(get_data_path().join("db/index_v6.redb"))
-            .map_or(0, |metadata| metadata.len());
+        let database_bytes = std::fs::metadata(
+            get_data_path()
+                .join("db")
+                .join(crate::storage::current::DB_FILE_NAME),
+        )
+        .map_or(0, |metadata| metadata.len());
         let write_behind = WRITE_BEHIND.status();
         let memory = performance::memory_snapshot();
         let tree_snapshot_memory_bytes = std::mem::size_of_val(TREE_SNAPSHOT.in_memory)

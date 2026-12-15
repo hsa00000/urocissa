@@ -24,6 +24,7 @@
     <UploadModal v-if="modalStore.showUploadModal && route.name !== 'upload'" />
     <SettingModal v-if="modalStore.showSettingModal" />
     <ReindexModal />
+    <EditTimestampModal v-if="modalStore.timestampContext !== null" />
   </v-app>
 </template>
 
@@ -43,6 +44,7 @@ import EditAlbumsModal from '@/components/Modal/EditAlbumsModal.vue'
 import EditBatchAlbumsModal from '@/components/Modal/EditBatchAlbumsModal.vue'
 import SettingModal from '@/components/Modal/SettingModal.vue'
 import ReindexModal from '@/components/Modal/Reindex/ReindexModal.vue'
+import EditTimestampModal from '@/components/Modal/Timestamp/EditTimestampModal.vue'
 import { useModalStore } from '@/store/modalStore'
 import { createRootRouteKey } from '@/route/rootRouteKey'
 

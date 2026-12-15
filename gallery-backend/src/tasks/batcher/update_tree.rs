@@ -31,7 +31,7 @@ pub fn update_tree_task() -> Result<(usize, usize)> {
     let data_table = TREE
         .store
         .reader()
-        .context("failed to open the V6 records table for tree rebuild")?;
+        .context("failed to open the current records table for tree rebuild")?;
     update_tree_from_reader(&data_table)
 }
 
@@ -58,7 +58,7 @@ pub fn update_tree_from_reader(data_table: &RecordReader) -> Result<(usize, usiz
 
 fn tree_state_from_reader(data_table: &RecordReader) -> Result<TreeState> {
     let record_count = usize::try_from(data_table.len()?)
-        .context("V6 record count exceeds this platform's address space")?;
+        .context("record count exceeds this platform's address space")?;
     let records = data_table.values()?.map(|guard| {
         let value = guard?;
         let mut abstract_data = value.into_value();
@@ -80,9 +80,9 @@ mod tests {
     use crate::storage::DataStore;
 
     #[derive(Debug)]
-    struct RawV6Bytes;
+    struct RawTestBytes;
 
-    impl Value for RawV6Bytes {
+    impl Value for RawTestBytes {
         type SelfType<'a> = &'a [u8];
         type AsBytes<'a> = &'a [u8];
 
@@ -102,19 +102,19 @@ mod tests {
         }
 
         fn type_name() -> TypeName {
-            TypeName::new("AbstractDataV6")
+            crate::storage::current::RawRecordBytes::type_name()
         }
     }
 
     #[test]
-    fn startup_scan_stops_at_corrupt_v6_record_and_reports_key() -> Result<()> {
+    fn startup_scan_stops_at_corrupt_record_and_reports_key() -> Result<()> {
         let directory = tempdir()?;
-        let path = directory.path().join("index_v6.redb");
+        let path = directory.path().join(crate::storage::current::DB_FILE_NAME);
         let database = Database::create(&path)?;
         let transaction = database.begin_write()?;
         {
             let mut table =
-                transaction.open_table(TableDefinition::<&str, RawV6Bytes>::new("records"))?;
+                transaction.open_table(TableDefinition::<&str, RawTestBytes>::new("records"))?;
             table.insert("broken-record", b"not-valid-bitcode".as_slice())?;
         }
         transaction.commit()?;

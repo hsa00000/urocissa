@@ -9,6 +9,13 @@ export interface ReindexRequestContext {
   targetCount: number
 }
 
+export interface TimestampContext {
+  kind: 'single' | 'batch'
+  selection: SelectionDescriptor
+  timestamp: number
+  isolationId: IsolationId
+}
+
 export const useModalStore = (isolationId: IsolationId) =>
   defineStore('modalStore' + isolationId, {
     state: (): {
@@ -25,6 +32,7 @@ export const useModalStore = (isolationId: IsolationId) =>
       showSettingModal: boolean
       showShareLoginModal: boolean
       reindexContext: ReindexRequestContext | null
+      timestampContext: TimestampContext | null
     } => ({
       showEditTagsModal: false,
       showBatchEditTagsModal: false,
@@ -38,7 +46,8 @@ export const useModalStore = (isolationId: IsolationId) =>
       showDeleteShareModal: false,
       showSettingModal: false,
       showShareLoginModal: false,
-      reindexContext: null
+      reindexContext: null,
+      timestampContext: null
     }),
     actions: {
       openReindex(context: ReindexRequestContext) {

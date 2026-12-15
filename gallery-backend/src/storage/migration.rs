@@ -1,18 +1,14 @@
-use std::{
-    fs,
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
-    time::Instant,
-};
+use std::{fs, path::Path, time::Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use redb::{
     DatabaseError, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    TableDefinition, TypeName, Value,
 };
 
 use super::{
     cache::{CacheClass, database_builder},
+    current::{DB_FILE_NAME, MIGRATING_DB_NAME, StoredRecord},
     legacy_v5::LegacyAbstractData,
     store::DataStore,
     v6::V6AbstractData,
@@ -20,8 +16,8 @@ use super::{
 use crate::public::constant::storage::get_data_path;
 
 const V5_DB_NAME: &str = "index_v5.redb";
-const V6_DB_NAME: &str = "index_v6.redb";
-const MIGRATING_DB_NAME: &str = "index_v6.redb.migrating";
+const CURRENT_DB_NAME: &str = DB_FILE_NAME;
+const LEGACY_V6_DB_NAME: &str = "index_v6.redb";
 const RECORD_BATCH_SIZE: usize = 16_384;
 const LEGACY_TABLE_NAME: &str = "database";
 
@@ -32,53 +28,80 @@ pub fn prepare_storage() -> Result<()> {
 pub(crate) fn prepare_storage_at(db_dir: &Path) -> Result<()> {
     fs::create_dir_all(db_dir)
         .with_context(|| format!("failed to create database directory {}", db_dir.display()))?;
+    for entry in fs::read_dir(db_dir)? {
+        let name = entry?.file_name();
+        if let Some(version) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("index_v"))
+            .and_then(|name| name.strip_suffix(".redb"))
+            .and_then(|version| version.parse::<u32>().ok())
+            && version > super::current::SCHEMA_VERSION
+        {
+            bail!("database schema V{version} requires a newer application");
+        }
+    }
 
-    let current = db_dir.join(V6_DB_NAME);
+    let current = db_dir.join(CURRENT_DB_NAME);
     if current.exists() {
+        DataStore::open(&current)?.record_count()?;
         return Ok(());
     }
 
+    let v6 = db_dir.join(LEGACY_V6_DB_NAME);
+    let v5 = db_dir.join(V5_DB_NAME);
+    if !v6.exists() && !v5.exists() {
+        for name in ["index.redb", "index_v4.redb"] {
+            if db_dir.join(name).exists() {
+                bail!("unsupported legacy database {name}; upgrade it to V5 before continuing");
+            }
+        }
+    }
     let migrating = db_dir.join(MIGRATING_DB_NAME);
     if migrating.exists() {
-        info!("Removing incomplete V6 migration before restarting");
-        remove_file(&migrating, "incomplete V6 migration")?;
+        if !v6.exists() && !v5.exists() {
+            bail!("incomplete migration exists without a source database");
+        }
+        info!("Removing incomplete migration before restarting");
+        remove_file(&migrating, "incomplete migration")?;
     }
 
-    let v5 = db_dir.join(V5_DB_NAME);
+    if v6.exists() {
+        migrate_source(&v6, &migrating, &current)?;
+        return Ok(());
+    }
     if v5.exists() {
-        info!("Migrating V5 bitcode database to frozen V6 bitcode storage");
-        migrate_v5(&v5, &migrating, &current)?;
+        info!("Migrating V5 bitcode database to {DB_FILE_NAME}");
+        migrate_source(&v5, &migrating, &current)?;
         info!(
-            "V5 migration completed; V6 database is ready at {}",
+            "Migration completed; database is ready at {}",
             current.display()
         );
         return Ok(());
     }
 
-    // Experimental unversioned files are intentionally ignored. Only the
-    // explicitly versioned V5 and V6 paths participate in storage selection.
-    info!("Creating a new empty V6 database at {}", current.display());
-    drop(DataStore::initialize_empty(&current)?);
+    info!("Creating a new empty database at {}", current.display());
+    drop(DataStore::initialize_empty(&migrating)?);
+    fs::rename(migrating, current)?;
     Ok(())
 }
 
-fn migrate_v5(source_path: &Path, migrating_path: &Path, current_path: &Path) -> Result<()> {
+fn migrate_source(source_path: &Path, migrating_path: &Path, current_path: &Path) -> Result<()> {
     let result = match database_builder(CacheClass::Migration).open_read_only(source_path) {
-        Ok(old_db) => migrate_v5_from_database(&old_db, migrating_path, current_path),
+        Ok(old_db) => migrate_from_database(&old_db, source_path, migrating_path, current_path),
         Err(DatabaseError::RepairAborted) => {
-            warn!("V5 database requires repair; repairing index_v5.redb in place");
+            warn!("Source database requires repair: {}", source_path.display());
             let repaired_db = database_builder(CacheClass::Migration)
                 .open(source_path)
                 .with_context(|| {
                     format!(
-                        "failed to repair V5 database in place {}",
+                        "failed to repair source database in place {}",
                         source_path.display()
                     )
                 })?;
-            migrate_v5_from_database(&repaired_db, migrating_path, current_path)
+            migrate_from_database(&repaired_db, source_path, migrating_path, current_path)
         }
         Err(error) => Err(error)
-            .with_context(|| format!("failed to open V5 database {}", source_path.display())),
+            .with_context(|| format!("failed to open source database {}", source_path.display())),
     };
 
     if result.is_err()
@@ -86,36 +109,94 @@ fn migrate_v5(source_path: &Path, migrating_path: &Path, current_path: &Path) ->
         && let Err(error) = fs::remove_file(migrating_path)
     {
         warn!(
-            "Failed to remove incomplete V6 migration {}: {error}",
+            "Failed to remove incomplete migration {}: {error}",
             migrating_path.display()
         );
     }
     result
 }
 
-fn migrate_v5_from_database(
+fn migrate_from_database(
+    old_db: &impl ReadableDatabase,
+    source_path: &Path,
+    migrating_path: &Path,
+    current_path: &Path,
+) -> Result<()> {
+    if source_path
+        .file_name()
+        .is_some_and(|name| name == LEGACY_V6_DB_NAME)
+    {
+        return migrate_records::<6>(old_db, migrating_path, current_path);
+    }
+    migrate_records::<5>(old_db, migrating_path, current_path)
+}
+
+#[derive(Debug)]
+struct SourceBytes<const VERSION: u8>;
+
+impl<const VERSION: u8> Value for SourceBytes<VERSION> {
+    type SelfType<'a> = &'a [u8];
+    type AsBytes<'a> = &'a [u8];
+    fn fixed_width() -> Option<usize> {
+        None
+    }
+    fn from_bytes<'a>(data: &'a [u8]) -> &'a [u8]
+    where
+        Self: 'a,
+    {
+        data
+    }
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> &'a [u8]
+    where
+        Self: 'b,
+    {
+        value
+    }
+    fn type_name() -> TypeName {
+        if VERSION == 5 {
+            LegacyAbstractData::type_name()
+        } else {
+            super::v6::RawV6Bytes::type_name()
+        }
+    }
+}
+
+fn migrate_records<const VERSION: u8>(
     old_db: &impl ReadableDatabase,
     migrating_path: &Path,
     current_path: &Path,
 ) -> Result<()> {
     let read_txn = old_db.begin_read()?;
     let old_table = read_txn
-        .open_table(TableDefinition::<&str, LegacyAbstractData>::new(
-            LEGACY_TABLE_NAME,
+        .open_table(TableDefinition::<&str, SourceBytes<VERSION>>::new(
+            if VERSION == 5 {
+                LEGACY_TABLE_NAME
+            } else {
+                "records"
+            },
         ))
-        .with_context(|| format!("failed to open V5 table {LEGACY_TABLE_NAME}"))?;
+        .with_context(|| format!("failed to open V{VERSION} source table"))?;
     let expected_count = old_table.len()?;
     let store = DataStore::initialize_empty(migrating_path)?;
     let started = Instant::now();
     let mut processed = 0_u64;
     let mut batch = Vec::with_capacity(RECORD_BATCH_SIZE);
+    let mut codec = bitcode::Buffer::new();
 
     for entry in old_table.iter()? {
         let (key, value) = entry?;
         let key = key.value().to_owned();
-        let legacy = catch_unwind(AssertUnwindSafe(|| value.value()))
-            .map_err(|_| anyhow!("failed to decode V5 record {key}: bitcode payload is invalid"))?;
-        batch.push((key, legacy));
+        let converted = if VERSION == 5 {
+            let legacy = codec
+                .decode::<LegacyAbstractData>(value.value())
+                .with_context(|| format!("failed to decode V5 record {key}"))?;
+            V6AbstractData::from_v5(legacy)?
+        } else {
+            codec
+                .decode::<V6AbstractData>(value.value())
+                .with_context(|| format!("failed to decode V6 record {key}"))?
+        };
+        batch.push((key, StoredRecord::from(converted)));
 
         if batch.len() == RECORD_BATCH_SIZE {
             processed += migrate_batch(&store, std::mem::take(&mut batch))?;
@@ -129,47 +210,49 @@ fn migrate_v5_from_database(
     }
 
     if processed != expected_count {
-        bail!("V6 migration count mismatch: processed {processed}, expected {expected_count}");
+        bail!("migration count mismatch: processed {processed}, expected {expected_count}");
     }
 
     let destination_count = store.record_count()?;
     if destination_count != expected_count {
-        bail!("V6 destination count mismatch: {destination_count}, expected {expected_count}");
+        bail!("destination count mismatch: {destination_count}, expected {expected_count}");
     }
 
     // This Immediate commit persists all preceding Durability::None batches.
     store.sync()?;
+    // This one-time scan validates the exact on-disk destination bytes before publication.
+    for record in store.reader()?.values()? {
+        record?;
+    }
     drop(store);
     drop(old_table);
     drop(read_txn);
 
     if current_path.exists() {
         bail!(
-            "refusing to overwrite existing V6 database {}",
+            "refusing to overwrite existing database {}",
             current_path.display()
         );
     }
     fs::rename(migrating_path, current_path).with_context(|| {
         format!(
-            "failed to finalize V6 migration from {} to {}",
+            "failed to finalize migration from {} to {}",
             migrating_path.display(),
             current_path.display()
         )
     })?;
     info!(
-        "V5 to V6 migration completed: {processed} records in {:.2}s",
+        "Migration to {DB_FILE_NAME} completed: {processed} records in {:.2}s",
         started.elapsed().as_secs_f64()
     );
     Ok(())
 }
 
-fn migrate_batch(store: &DataStore, batch: Vec<(String, LegacyAbstractData)>) -> Result<u64> {
+fn migrate_batch(store: &DataStore, batch: Vec<(String, StoredRecord)>) -> Result<u64> {
     let count = batch.len() as u64;
     store.write_with_durability(Durability::None, |writer| {
-        for (key, legacy) in batch {
-            let value = V6AbstractData::from_v5(legacy)
-                .with_context(|| format!("failed to convert V5 record {key}"))?;
-            writer.insert_v6_at(&key, value)?;
+        for (key, value) in batch {
+            writer.insert_stored_at(&key, value)?;
         }
         Ok::<(), anyhow::Error>(())
     })?;
@@ -183,7 +266,7 @@ fn log_progress(processed: u64, total: u64, started: Instant) {
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     #[allow(clippy::cast_precision_loss)]
     let rate = processed as f64 / elapsed;
-    info!("Migrating V5 to V6: {processed}/{total}, {rate:.0} records/s");
+    info!("Migrating to {DB_FILE_NAME}: {processed}/{total}, {rate:.0} records/s");
 }
 
 fn remove_file(path: &Path, description: &str) -> Result<()> {
@@ -204,6 +287,70 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn migrates_real_v6_table_preserving_all_three_record_kinds() -> Result<()> {
+        let directory = tempdir()?;
+        let source = directory.path().join(LEGACY_V6_DB_NAME);
+        let expected = [
+            legacy_image_fixture().1,
+            legacy_video_fixture().1,
+            legacy_album_fixture().1,
+        ]
+        .into_iter()
+        .map(V6AbstractData::from_v5)
+        .collect::<Result<Vec<_>>>()?;
+        {
+            let database = Database::create(&source)?;
+            let transaction = database.begin_write()?;
+            {
+                let mut table = transaction
+                    .open_table(TableDefinition::<&str, V6AbstractData>::new("records"))?;
+                for record in &expected {
+                    table.insert(record.id(), record.clone())?;
+                }
+            }
+            transaction.commit()?;
+        }
+        let original_bytes = fs::read(&source)?;
+        prepare_storage_at(directory.path())?;
+        assert_eq!(fs::read(&source)?, original_bytes);
+        let destination = directory.path().join(DB_FILE_NAME);
+        {
+            let store = DataStore::open(&destination)?;
+            assert_eq!(store.record_count()?, 3);
+            for record in &expected {
+                let actual = store.reader()?.get(record.id())?.unwrap().into_value();
+                assert_eq!(actual.timestamp_override_ms(), None);
+                assert_eq!(V6AbstractData::from(&actual), *record);
+                assert_eq!(
+                    actual.compute_timestamp(crate::public::constant::DEFAULT_PRIORITY_LIST),
+                    record
+                        .clone()
+                        .into_domain()?
+                        .compute_timestamp(crate::public::constant::DEFAULT_PRIORITY_LIST)
+                );
+            }
+            let mut data = store.reader()?.get("image-1")?.unwrap().into_value();
+            data.set_timestamp_override_ms(Some(-123));
+            store.write(|writer| writer.insert(&data))?;
+        }
+        prepare_storage_at(directory.path())?;
+        let store = DataStore::open(&destination)?;
+        let image = store.reader()?.get("image-1")?.unwrap().into_value();
+        assert_eq!(image.timestamp_override_ms(), Some(-123));
+        assert_eq!(image.compute_timestamp(&[]), -123);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_newer_database_instead_of_opening_an_old_backup() -> Result<()> {
+        let directory = tempdir()?;
+        fs::write(directory.path().join("index_v8.redb"), b"future")?;
+        assert!(prepare_storage_at(directory.path()).is_err());
+        assert!(!directory.path().join(DB_FILE_NAME).exists());
+        Ok(())
+    }
     use crate::storage::legacy_v5::{
         LegacyAlbumCombined, LegacyAlbumMetadata, LegacyFileModify, LegacyImageCombined,
         LegacyImageMetadata, LegacyObjectSchema, LegacyObjectType, LegacyShare,
@@ -371,19 +518,19 @@ mod tests {
     }
 
     #[test]
-    fn creates_an_empty_v6_database() -> Result<()> {
+    fn creates_an_empty_current_database() -> Result<()> {
         let directory = tempdir()?;
         prepare_storage_at(directory.path())?;
-        let current = directory.path().join(V6_DB_NAME);
+        let current = directory.path().join(CURRENT_DB_NAME);
         let store = DataStore::open(&current)?;
         assert_eq!(store.record_count()?, 0);
         Ok(())
     }
 
     #[test]
-    fn v6_table_len_is_the_authoritative_record_count() -> Result<()> {
+    fn current_table_len_is_the_authoritative_record_count() -> Result<()> {
         let directory = tempdir()?;
-        let store = DataStore::initialize_empty(&directory.path().join(V6_DB_NAME))?;
+        let store = DataStore::initialize_empty(&directory.path().join(CURRENT_DB_NAME))?;
         let (id, legacy) = legacy_image_fixture();
         let value = V6AbstractData::from_v5(legacy)?.into_domain()?;
 
@@ -396,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v5_directly_to_v6_and_keeps_source() -> Result<()> {
+    fn migrates_v5_directly_to_current_and_keeps_source() -> Result<()> {
         let directory = tempdir()?;
         let source = directory.path().join(V5_DB_NAME);
         let id = create_v5(&source)?;
@@ -405,7 +552,7 @@ mod tests {
         prepare_storage_at(directory.path())?;
 
         assert_eq!(fs::read(&source)?, source_before);
-        let store = DataStore::open(&directory.path().join(V6_DB_NAME))?;
+        let store = DataStore::open(&directory.path().join(CURRENT_DB_NAME))?;
         let value = store
             .read(|reader| reader.get(id.as_str()))?
             .expect("migrated image")
@@ -451,44 +598,44 @@ mod tests {
         prepare_storage_at(directory.path())?;
 
         assert!(!directory.path().join(MIGRATING_DB_NAME).exists());
-        assert!(directory.path().join(V6_DB_NAME).exists());
+        assert!(directory.path().join(CURRENT_DB_NAME).exists());
         Ok(())
     }
 
     #[test]
-    fn existing_v6_always_wins_over_v5() -> Result<()> {
+    fn existing_current_database_wins_over_legacy() -> Result<()> {
         let directory = tempdir()?;
         create_v5(&directory.path().join(V5_DB_NAME))?;
         drop(DataStore::initialize_empty(
-            &directory.path().join(V6_DB_NAME),
+            &directory.path().join(CURRENT_DB_NAME),
         )?);
 
         prepare_storage_at(directory.path())?;
 
-        let store = DataStore::open(&directory.path().join(V6_DB_NAME))?;
+        let store = DataStore::open(&directory.path().join(CURRENT_DB_NAME))?;
         assert_eq!(store.record_count()?, 0);
         Ok(())
     }
 
     #[test]
-    fn unversioned_database_is_ignored() -> Result<()> {
+    fn unsupported_database_is_not_replaced_with_an_empty_library() -> Result<()> {
         let directory = tempdir()?;
         fs::write(directory.path().join("index.redb"), b"ignored")?;
         fs::write(directory.path().join("index_v4.redb"), b"also ignored")?;
 
-        prepare_storage_at(directory.path())?;
+        assert!(prepare_storage_at(directory.path()).is_err());
 
         assert_eq!(fs::read(directory.path().join("index.redb"))?, b"ignored");
         assert_eq!(
             fs::read(directory.path().join("index_v4.redb"))?,
             b"also ignored"
         );
-        assert!(directory.path().join(V6_DB_NAME).exists());
+        assert!(!directory.path().join(CURRENT_DB_NAME).exists());
         Ok(())
     }
 
     #[test]
-    fn migration_decode_error_removes_temporary_v6_and_reports_key() -> Result<()> {
+    fn migration_decode_error_removes_temporary_output_and_reports_key() -> Result<()> {
         let directory = tempdir()?;
         let source = directory.path().join(V5_DB_NAME);
         let database = Database::create(&source)?;
@@ -505,15 +652,15 @@ mod tests {
         assert!(format!("{error:#}").contains("broken-v5-record"));
         assert!(source.exists());
         assert!(!directory.path().join(MIGRATING_DB_NAME).exists());
-        assert!(!directory.path().join(V6_DB_NAME).exists());
+        assert!(!directory.path().join(CURRENT_DB_NAME).exists());
         Ok(())
     }
 
     #[test]
-    fn v6_table_type_is_checked_when_opened() -> Result<()> {
+    fn current_table_type_is_checked_when_opened() -> Result<()> {
         let directory = tempdir()?;
         create_v5(&directory.path().join(V5_DB_NAME))?;
-        let path = directory.path().join(V6_DB_NAME);
+        let path = directory.path().join(CURRENT_DB_NAME);
         let db = Database::create(&path)?;
         let txn = db.begin_write()?;
         {
@@ -522,9 +669,7 @@ mod tests {
         txn.commit()?;
         drop(db);
 
-        prepare_storage_at(directory.path())?;
-        let store = DataStore::open(&path)?;
-        assert!(store.record_count().is_err());
+        assert!(prepare_storage_at(directory.path()).is_err());
         assert!(directory.path().join(V5_DB_NAME).exists());
         Ok(())
     }
@@ -577,7 +722,7 @@ mod tests {
         assert!(!directory.path().join(MIGRATING_DB_NAME).exists());
         assert!(ReadOnlyDatabase::open(&source).is_ok());
         let (id, _) = legacy_image_fixture();
-        let store = DataStore::open(&directory.path().join(V6_DB_NAME))?;
+        let store = DataStore::open(&directory.path().join(CURRENT_DB_NAME))?;
         let value = store
             .read(|reader| reader.get(id.as_str()))?
             .expect("migrated image")

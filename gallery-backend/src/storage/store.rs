@@ -12,11 +12,12 @@ use redb::{
 
 use super::{
     cache::{CacheClass, database_builder},
-    v6::{RawV6Bytes, V6AbstractData},
+    current::{RawRecordBytes, StoredRecord},
 };
 use crate::public::structure::abstract_data::AbstractData;
 
-pub(crate) const RECORDS_TABLE: TableDefinition<&str, RawV6Bytes> = TableDefinition::new("records");
+pub(crate) const RECORDS_TABLE: TableDefinition<&str, RawRecordBytes> =
+    TableDefinition::new("records");
 
 pub struct DataStore {
     db: Database,
@@ -25,16 +26,16 @@ pub struct DataStore {
 }
 
 pub struct RecordReader {
-    table: ReadOnlyTable<&'static str, RawV6Bytes>,
+    table: ReadOnlyTable<&'static str, RawRecordBytes>,
 }
 
 pub struct RecordIter<'a> {
-    inner: redb::Range<'a, &'static str, RawV6Bytes>,
+    inner: redb::Range<'a, &'static str, RawRecordBytes>,
     codec: Buffer,
 }
 
 pub struct RecordValuesIter<'a> {
-    inner: redb::Range<'a, &'static str, RawV6Bytes>,
+    inner: redb::Range<'a, &'static str, RawRecordBytes>,
     codec: Buffer,
 }
 
@@ -57,7 +58,7 @@ impl RecordValue {
 }
 
 pub struct RecordWriter<'txn> {
-    table: Table<'txn, &'static str, RawV6Bytes>,
+    table: Table<'txn, &'static str, RawRecordBytes>,
     codec: Buffer,
     io_timing: RecordIoTiming,
 }
@@ -85,7 +86,7 @@ impl DataStore {
         Ok(Self {
             db: database_builder(cache_class)
                 .create(path)
-                .with_context(|| format!("failed to open V6 database {}", path.display()))?,
+                .with_context(|| format!("failed to open current database {}", path.display()))?,
             #[cfg(feature = "performance-test")]
             cache_limit_bytes: cache_class.limit_bytes(),
         })
@@ -237,10 +238,10 @@ impl RecordReader {
         let Some(value) = self.table.get(key)? else {
             return Ok(None);
         };
-        let value = bitcode::decode::<V6AbstractData>(value.value())
-            .map_err(|error| anyhow!("failed to decode V6 record {key}: {error}"))?
+        let value = bitcode::decode::<StoredRecord>(value.value())
+            .map_err(|error| anyhow!("failed to decode stored record {key}: {error}"))?
             .into_domain()
-            .with_context(|| format!("failed to convert V6 record {key}"))?;
+            .with_context(|| format!("failed to convert stored record {key}"))?;
         Ok(Some(RecordValue(value)))
     }
 
@@ -290,17 +291,17 @@ impl RecordIter<'_> {
         &mut self,
         entry: redb::Result<(
             redb::AccessGuard<'_, &'static str>,
-            redb::AccessGuard<'_, RawV6Bytes>,
+            redb::AccessGuard<'_, RawRecordBytes>,
         )>,
     ) -> Result<(RecordKey, RecordValue)> {
         let (key, value) = entry?;
         let key = key.value().to_owned();
         let value = self
             .codec
-            .decode::<V6AbstractData>(value.value())
-            .map_err(|error| anyhow!("failed to decode V6 record {key}: {error}"))?
+            .decode::<StoredRecord>(value.value())
+            .map_err(|error| anyhow!("failed to decode stored record {key}: {error}"))?
             .into_domain()
-            .with_context(|| format!("failed to convert V6 record {key}"))?;
+            .with_context(|| format!("failed to convert stored record {key}"))?;
         Ok((RecordKey(key), RecordValue(value)))
     }
 }
@@ -330,58 +331,58 @@ impl RecordValuesIter<'_> {
         &mut self,
         entry: redb::Result<(
             redb::AccessGuard<'_, &'static str>,
-            redb::AccessGuard<'_, RawV6Bytes>,
+            redb::AccessGuard<'_, RawRecordBytes>,
         )>,
     ) -> Result<RecordValue> {
         let (key, value) = entry?;
         let key = key.value();
         let value = self
             .codec
-            .decode::<V6AbstractData>(value.value())
-            .map_err(|error| anyhow!("failed to decode V6 record {key}: {error}"))?
+            .decode::<StoredRecord>(value.value())
+            .map_err(|error| anyhow!("failed to decode stored record {key}: {error}"))?
             .into_domain()
-            .with_context(|| format!("failed to convert V6 record {key}"))?;
+            .with_context(|| format!("failed to convert stored record {key}"))?;
         Ok(RecordValue(value))
     }
 }
 
 impl RecordWriter<'_> {
     pub fn get(&mut self, key: &str) -> Result<Option<RecordValue>> {
-        self.get_v6(key)?
-            .map(V6AbstractData::into_domain)
+        self.get_stored(key)?
+            .map(StoredRecord::into_domain)
             .transpose()
-            .with_context(|| format!("failed to convert V6 record {key}"))
+            .with_context(|| format!("failed to convert stored record {key}"))
             .map(|value| value.map(RecordValue))
     }
 
-    pub fn get_v6(&mut self, key: &str) -> Result<Option<V6AbstractData>> {
+    pub fn get_stored(&mut self, key: &str) -> Result<Option<StoredRecord>> {
         let Some(value) = self.table.get(key)? else {
             return Ok(None);
         };
         let value = self
             .codec
-            .decode::<V6AbstractData>(value.value())
-            .map_err(|error| anyhow!("failed to decode V6 record {key}: {error}"))?;
+            .decode::<StoredRecord>(value.value())
+            .map_err(|error| anyhow!("failed to decode stored record {key}: {error}"))?;
         Ok(Some(value))
     }
 
-    pub(crate) fn get_v6_profiled(&mut self, key: &str) -> Result<Option<V6AbstractData>> {
+    pub(crate) fn get_stored_profiled(&mut self, key: &str) -> Result<Option<StoredRecord>> {
         let started = Instant::now();
-        let result = self.get_v6(key);
+        let result = self.get_stored(key);
         self.io_timing.decode = self.io_timing.decode.saturating_add(started.elapsed());
         result
     }
 
     pub fn insert(&mut self, value: &AbstractData) -> Result<()> {
         let key = value.hash();
-        let stored = V6AbstractData::from(value);
-        self.insert_v6_at(key.as_str(), stored)
+        let stored = StoredRecord::from(value);
+        self.insert_stored_at(key.as_str(), stored)
     }
 
     #[cfg(feature = "performance-test")]
     pub fn insert_owned(&mut self, value: AbstractData) -> Result<()> {
         let key = value.hash();
-        self.insert_v6_at(key.as_str(), V6AbstractData::from(value))
+        self.insert_stored_at(key.as_str(), StoredRecord::from(value))
     }
 
     #[cfg(all(test, feature = "performance-test"))]
@@ -392,7 +393,7 @@ impl RecordWriter<'_> {
                 value.hash()
             ));
         }
-        self.insert_v6_at(key, V6AbstractData::from(value))
+        self.insert_stored_at(key, StoredRecord::from(value))
     }
 
     pub fn insert_at_owned(&mut self, key: &str, value: AbstractData) -> Result<()> {
@@ -402,16 +403,16 @@ impl RecordWriter<'_> {
                 value.hash()
             ));
         }
-        self.insert_v6_at(key, V6AbstractData::from(value))
+        self.insert_stored_at(key, StoredRecord::from(value))
     }
 
     // Ownership is intentional: write callers transfer the converted record
     // instead of retaining it or cloning its dynamic fields.
     #[allow(clippy::needless_pass_by_value)]
-    pub fn insert_v6_at(&mut self, key: &str, value: V6AbstractData) -> Result<()> {
+    pub fn insert_stored_at(&mut self, key: &str, value: StoredRecord) -> Result<()> {
         if value.id() != key {
             return Err(anyhow!(
-                "record key {key} does not match V6 record id {}",
+                "record key {key} does not match stored record id {}",
                 value.id()
             ));
         }
@@ -420,9 +421,13 @@ impl RecordWriter<'_> {
         Ok(())
     }
 
-    pub(crate) fn insert_v6_at_profiled(&mut self, key: &str, value: V6AbstractData) -> Result<()> {
+    pub(crate) fn insert_stored_at_profiled(
+        &mut self,
+        key: &str,
+        value: StoredRecord,
+    ) -> Result<()> {
         let started = Instant::now();
-        let result = self.insert_v6_at(key, value);
+        let result = self.insert_stored_at(key, value);
         self.io_timing.encode_insert = self
             .io_timing
             .encode_insert
@@ -446,9 +451,9 @@ mod tests {
     use super::*;
     use crate::storage::v6::{V6ImageCombined, V6ImageMetadata, V6ObjectSchema, V6ObjectType};
 
-    fn fixture(id: &str, description_len: usize) -> V6AbstractData {
+    fn fixture(id: &str, description_len: usize) -> StoredRecord {
         let id = ArrayString::<64>::from(id).unwrap();
-        V6AbstractData::Image(V6ImageCombined {
+        crate::storage::v6::V6AbstractData::Image(V6ImageCombined {
             object: V6ObjectSchema {
                 id,
                 obj_type: V6ObjectType::Image,
@@ -474,10 +479,11 @@ mod tests {
                 alias: Vec::new(),
             },
         })
+        .into()
     }
 
     #[test]
-    fn raw_reader_opens_table_written_with_typed_v6_value() -> Result<()> {
+    fn raw_reader_opens_table_written_with_typed_current_value() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("typed.redb");
         let expected = fixture("typed-record", 8);
@@ -485,7 +491,7 @@ mod tests {
             let database = Database::create(&path)?;
             let transaction = database.begin_write()?;
             {
-                let definition = TableDefinition::<&str, V6AbstractData>::new("records");
+                let definition = TableDefinition::<&str, StoredRecord>::new("records");
                 let mut table = transaction.open_table(definition)?;
                 table.insert(expected.id(), expected.clone())?;
             }
@@ -498,7 +504,7 @@ mod tests {
             .get(expected.id())?
             .expect("typed record")
             .into_value();
-        assert_eq!(V6AbstractData::from(actual), expected);
+        assert_eq!(StoredRecord::from(actual), expected);
         Ok(())
     }
 
@@ -509,12 +515,12 @@ mod tests {
         let expected = fixture("raw-record", 32);
         {
             let store = DataStore::initialize_empty(&path)?;
-            store.write(|writer| writer.insert_v6_at(expected.id(), expected.clone()))?;
+            store.write(|writer| writer.insert_stored_at(expected.id(), expected.clone()))?;
         }
 
         let database = Database::open(&path)?;
         let transaction = database.begin_read()?;
-        let definition = TableDefinition::<&str, V6AbstractData>::new("records");
+        let definition = TableDefinition::<&str, StoredRecord>::new("records");
         let table = transaction.open_table(definition)?;
         assert_eq!(table.get(expected.id())?.unwrap().value(), expected);
         Ok(())
@@ -528,19 +534,19 @@ mod tests {
         let large = fixture("large-record", 16 * 1024);
         let store = DataStore::initialize_empty(&path)?;
         store.write(|writer| {
-            writer.insert_v6_at(small.id(), small.clone())?;
-            writer.insert_v6_at(large.id(), large.clone())?;
-            writer.insert_v6_at(small.id(), small.clone())?;
+            writer.insert_stored_at(small.id(), small.clone())?;
+            writer.insert_stored_at(large.id(), large.clone())?;
+            writer.insert_stored_at(small.id(), small.clone())?;
             Ok::<(), anyhow::Error>(())
         })?;
 
         let reader = store.reader()?;
         assert_eq!(
-            V6AbstractData::from(reader.get(small.id())?.unwrap().into_value()),
+            StoredRecord::from(reader.get(small.id())?.unwrap().into_value()),
             small
         );
         assert_eq!(
-            V6AbstractData::from(reader.get(large.id())?.unwrap().into_value()),
+            StoredRecord::from(reader.get(large.id())?.unwrap().into_value()),
             large
         );
         Ok(())
@@ -554,8 +560,8 @@ mod tests {
         let second = fixture("b-values-record", 64);
         let store = DataStore::initialize_empty(&path)?;
         store.write(|writer| {
-            writer.insert_v6_at(first.id(), first.clone())?;
-            writer.insert_v6_at(second.id(), second.clone())?;
+            writer.insert_stored_at(first.id(), first.clone())?;
+            writer.insert_stored_at(second.id(), second.clone())?;
             Ok::<(), anyhow::Error>(())
         })?;
 
@@ -566,13 +572,13 @@ mod tests {
                 let (key, value) = entry?;
                 Ok::<_, anyhow::Error>((
                     key.value().to_owned(),
-                    V6AbstractData::from(value.into_value()),
+                    StoredRecord::from(value.into_value()),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let values = reader
             .values()?
-            .map(|entry| entry.map(RecordValue::into_value).map(V6AbstractData::from))
+            .map(|entry| entry.map(RecordValue::into_value).map(StoredRecord::from))
             .collect::<Result<Vec<_>>>()?;
 
         assert_eq!(
@@ -626,12 +632,13 @@ mod tests {
         let store = DataStore::initialize_empty(&path)?;
         let record = fixture("rollback-record", 8);
 
-        let mismatch = store.write(|writer| writer.insert_v6_at("different-key", record.clone()));
+        let mismatch =
+            store.write(|writer| writer.insert_stored_at("different-key", record.clone()));
         assert!(mismatch.is_err());
         assert_eq!(store.record_count()?, 0);
 
         let rollback = store.write(|writer| {
-            writer.insert_v6_at(record.id(), record.clone())?;
+            writer.insert_stored_at(record.id(), record.clone())?;
             Err::<(), _>(anyhow!("abort transaction"))
         });
         assert!(rollback.is_err());
@@ -641,7 +648,7 @@ mod tests {
 
     #[cfg(feature = "performance-test")]
     #[test]
-    #[ignore = "local V6 codec allocation microbenchmark"]
+    #[ignore = "local current codec allocation microbenchmark"]
     #[allow(clippy::too_many_lines)]
     fn raw_reusable_codec_microbench_beats_typed_value_reference() -> Result<()> {
         use std::hint::black_box;
@@ -654,13 +661,13 @@ mod tests {
             samples[samples.len() / 2]
         }
 
-        fn legacy_insert(path: &Path, records: &[V6AbstractData]) -> Result<Duration> {
+        fn legacy_insert(path: &Path, records: &[StoredRecord]) -> Result<Duration> {
             let database = Database::create(path)?;
             let started = Instant::now();
             let mut transaction = database.begin_write()?;
             transaction.set_durability(Durability::None)?;
             {
-                let definition = TableDefinition::<&str, V6AbstractData>::new("records");
+                let definition = TableDefinition::<&str, StoredRecord>::new("records");
                 let mut table = transaction.open_table(definition)?;
                 for record in records {
                     table.insert(record.id(), record.clone())?;
@@ -670,12 +677,12 @@ mod tests {
             Ok(started.elapsed())
         }
 
-        fn reusable_insert(path: &Path, records: &[V6AbstractData]) -> Result<Duration> {
+        fn reusable_insert(path: &Path, records: &[StoredRecord]) -> Result<Duration> {
             let store = DataStore::initialize_empty(path)?;
             let started = Instant::now();
             store.write_with_durability(Durability::None, |writer| {
                 for record in records {
-                    writer.insert_v6_at(record.id(), record.clone())?;
+                    writer.insert_stored_at(record.id(), record.clone())?;
                 }
                 Ok::<(), anyhow::Error>(())
             })?;
@@ -685,7 +692,7 @@ mod tests {
         fn legacy_scan(path: &Path) -> Result<Duration> {
             let database = Database::open(path)?;
             let transaction = database.begin_read()?;
-            let definition = TableDefinition::<&str, V6AbstractData>::new("records");
+            let definition = TableDefinition::<&str, StoredRecord>::new("records");
             let table = transaction.open_table(definition)?;
             let started = Instant::now();
             for entry in table.iter()? {
@@ -708,7 +715,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let records = (0..RECORDS)
             .map(|index| {
-                V6AbstractData::from(AbstractData::generate_performance_data(
+                StoredRecord::from(AbstractData::generate_performance_data(
                     index as u64,
                     20_260_718,
                 ))
@@ -774,7 +781,7 @@ mod tests {
         let legacy_scan_median = median(legacy_scan_samples);
         let reusable_scan_median = median(reusable_scan_samples);
         eprintln!(
-            "V6 codec microbench: insert legacy={legacy_insert_median:?} reusable={reusable_insert_median:?}; \
+            "Current codec microbench: insert legacy={legacy_insert_median:?} reusable={reusable_insert_median:?}; \
              scan legacy={legacy_scan_median:?} reusable={reusable_scan_median:?}"
         );
         assert!(

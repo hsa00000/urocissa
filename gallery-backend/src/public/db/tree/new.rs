@@ -12,7 +12,9 @@ static TREE_PERSISTENCE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(
 use crate::public::constant::storage::get_data_path;
 
 static TREE_STORE: LazyLock<DataStore> = LazyLock::new(|| {
-    let path = get_data_path().join("db/index_v6.redb");
+    let path = get_data_path()
+        .join("db")
+        .join(crate::storage::current::DB_FILE_NAME);
     if let Some(parent) = path.parent()
         && !parent.exists()
     {

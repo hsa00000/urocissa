@@ -15,6 +15,7 @@
       <ItemFavorite :index-list="selection" />
       <ItemBatchEditTags />
       <ItemBatchEditAlbums v-if="canBatchEditAlbums" />
+      <ItemEditTimestamp :index-list="selection" />
 
       <v-divider></v-divider>
 
@@ -46,6 +47,7 @@ import ItemSetAsCover from '@Menu/MenuItem/ItemSetAsCover.vue'
 import ItemArchive from '@Menu/MenuItem/ItemArchive.vue'
 import ItemFavorite from '@Menu/MenuItem/ItemFavorite.vue'
 import ItemBatchEditTags from '@Menu/MenuItem/ItemBatchEditTags.vue'
+import ItemEditTimestamp from '@Menu/MenuItem/ItemEditTimestamp.vue'
 import ItemBatchEditAlbums from '@Menu/MenuItem/ItemBatchEditAlbums.vue'
 import ItemDownload from '@Menu/MenuItem/ItemDownload.vue'
 import ItemDelete from '@Menu/MenuItem/ItemDelete.vue'

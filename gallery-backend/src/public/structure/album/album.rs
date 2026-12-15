@@ -65,6 +65,7 @@ impl Album {
             is_archived: false,
             is_trashed: false,
             update_at: self.last_modified_time as i64,
+            timestamp_override_ms: None,
         };
 
         // Create AlbumMetadata

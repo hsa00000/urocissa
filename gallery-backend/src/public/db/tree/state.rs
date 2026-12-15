@@ -2823,6 +2823,76 @@ impl TreeState {
         Some(album)
     }
 
+    /// Prepare aggregates against a batch without publishing uncommitted timestamps.
+    pub fn albums_with_timestamp_overrides(
+        &self,
+        changes: &HashMap<SlotRef, i64>,
+        changed_at: i64,
+    ) -> Vec<AlbumCombined> {
+        let mut result = Vec::new();
+        let targets = TargetSet::from_slot_refs(changes.keys().copied(), self.arena.capacity());
+        for (id, album) in &self.albums {
+            let members = self.query.albums.get(id);
+            let affected = members.is_some_and(|members| targets.ordinals().intersects(members));
+            if !affected {
+                continue;
+            }
+            let mut accumulator = AlbumAccumulator::new(album.metadata.cover);
+            for record in members
+                .into_iter()
+                .flat_map(|members| members.iter())
+                .filter(|ordinal| !self.query.trashed.contains(*ordinal))
+                .filter_map(|ordinal| self.slot_for_ordinal(ordinal))
+            {
+                if let Some(cached) = self.get(record) {
+                    let mut member = AlbumMemberRef::from_cache(cached);
+                    if let Some(timestamp) = changes.get(&record) {
+                        member.timestamp = *timestamp;
+                    }
+                    accumulator.push(member);
+                }
+            }
+            result.push(accumulator.finish(album.clone(), changed_at));
+        }
+        result
+    }
+
+    pub fn publish_timestamp_overrides(
+        &mut self,
+        changes: &HashMap<SlotRef, i64>,
+        albums: Vec<AlbumCombined>,
+        changed_at: i64,
+    ) {
+        for (slot, timestamp) in changes {
+            if let Some(record) = self.arena.get_mut(*slot) {
+                record.timestamp = *timestamp;
+            }
+            if let Some(id) = self.get(*slot).map(|record| record.id)
+                && let Some(album) = self.albums.get_mut(&id)
+            {
+                album.object.timestamp_override_ms = Some(*timestamp);
+                album.object.touch_update_at(changed_at);
+            }
+        }
+        for mut album in albums {
+            if let Some(slot) = self.find(album.object.id.as_str())
+                && let Some(timestamp) = changes.get(&slot)
+            {
+                album.object.timestamp_override_ms = Some(*timestamp);
+            }
+            self.albums.insert(album.object.id, album);
+        }
+        let mut order = self
+            .order
+            .iter()
+            .copied()
+            .filter(|slot| !changes.contains_key(slot))
+            .collect();
+        sort_and_merge(&self.arena, &mut order, changes.keys().copied().collect());
+        self.order = Arc::new(order);
+        self.bump_structural_epoch();
+    }
+
     pub fn album_aggregate_excluding(
         &self,
         album_id: ArrayString<64>,
@@ -3717,6 +3787,52 @@ mod tests {
         assert_eq!(aggregate.metadata.last_modified_time, changed_at);
         assert!(aggregate.metadata.start_time.is_some());
         assert_eq!(aggregate.metadata.start_time, aggregate.metadata.end_time);
+    }
+
+    #[test]
+    fn timestamp_batch_prepares_aggregates_then_publishes_one_order_change() {
+        let album_id = ArrayString::<64>::from("timestamp-album").unwrap();
+        let mut records = Vec::new();
+        for (id, timestamp) in [("first", 100), ("second", 200)] {
+            let id = ArrayString::<64>::from(id).unwrap();
+            let mut metadata =
+                crate::public::structure::image::ImageMetadata::new(id, 10, 20, 30, "jpg".into());
+            metadata.albums.insert(album_id);
+            let mut object = ObjectSchema::new(id, ObjectType::Image);
+            object.timestamp_override_ms = Some(timestamp);
+            records.push(AbstractData::Image(
+                crate::public::structure::image::ImageCombined { object, metadata },
+            ));
+        }
+        let first_id = records[0].hash();
+        records.push(AbstractData::Album(AlbumCombined {
+            object: ObjectSchema::new(album_id, ObjectType::Album),
+            metadata: crate::public::structure::album::metadata::AlbumMetadata {
+                id: album_id,
+                cover: Some(first_id),
+                ..Default::default()
+            },
+        }));
+        let mut state = TreeState::from_records(records);
+        let first = state.find("first").unwrap();
+        let second = state.find("second").unwrap();
+        let epoch = state.structural_epoch();
+        let changes = HashMap::from([(first, 300), (second, -10)]);
+        let albums = state.albums_with_timestamp_overrides(&changes, 999);
+        assert_eq!(state.get(first).unwrap().timestamp, 100);
+        assert_eq!(state.structural_epoch(), epoch);
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].metadata.start_time, Some(-10));
+        assert_eq!(albums[0].metadata.end_time, Some(300));
+        assert_eq!(albums[0].metadata.cover, Some(first_id));
+        assert_eq!(albums[0].metadata.item_count, 2);
+        state.publish_timestamp_overrides(&changes, albums, 999);
+        assert_ne!(state.structural_epoch(), epoch);
+        assert_eq!(state.find("first"), Some(first));
+        let first_position = state.order.iter().position(|slot| *slot == first).unwrap();
+        let second_position = state.order.iter().position(|slot| *slot == second).unwrap();
+        assert!(first_position < second_position);
+        assert_eq!(state.albums[&album_id].metadata.end_time, Some(300));
     }
 
     #[test]

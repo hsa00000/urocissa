@@ -161,10 +161,16 @@ console.log(`artifact: ${outputPath}`)
 if (!result.passed) process.exitCode = 1
 
 function addStorageChecks(target, before, after, timingAdvisory) {
+  // Report v1 named the active format "v6"; v2 uses a version-neutral name.
+  const baselineSamples = before.current ?? before.v6
+  const currentSamples = after.current ?? after.v6
+  if (!Array.isArray(baselineSamples) || !Array.isArray(currentSamples)) {
+    throw new Error('Storage reports must contain active-format samples')
+  }
   const add = (name, passed, details) => {
     target.push({ name: `storage.${name}`, passed, ...details })
   }
-  add('schema', before.schemaVersion === after.schemaVersion, {
+  add('schema', [1, 2].includes(before.schemaVersion) && [1, 2].includes(after.schemaVersion), {
     baseline: before.schemaVersion,
     current: after.schemaVersion
   })
@@ -188,42 +194,42 @@ function addStorageChecks(target, before, after, timingAdvisory) {
   ]) {
     addTiming(
       add,
-      `v6.${field}`,
-      median(before.v6.map((sample) => sample[field])),
-      median(after.v6.map((sample) => sample[field])),
+      `current.${field}`,
+      median(baselineSamples.map((sample) => sample[field])),
+      median(currentSamples.map((sample) => sample[field])),
       timingAdvisory
     )
   }
 
   const baselineTreeMs = median(
-    before.v6.map((sample) => sample.treeStateWithDecodeMs)
+    baselineSamples.map((sample) => sample.treeStateWithDecodeMs)
   )
   const currentThroughput = median(
-    after.v6.map((sample) => sample.recordsPerSecond)
+    currentSamples.map((sample) => sample.recordsPerSecond)
   )
   const minimumThroughput =
     before.records / ((baselineTreeMs + 1) / 1000)
-  add('v6.throughput', currentThroughput >= minimumThroughput, {
+  add('current.throughput', currentThroughput >= minimumThroughput, {
     currentRecordsPerSecond: currentThroughput,
     minimumRecordsPerSecond: minimumThroughput
   })
 
-  const baselinePeak = median(before.v6.map((sample) => sample.peakRssBytes))
-  const currentPeak = median(after.v6.map((sample) => sample.peakRssBytes))
-  add('v6.peakRss', currentPeak <= baselinePeak + RSS_ALLOWANCE_BYTES, {
+  const baselinePeak = median(baselineSamples.map((sample) => sample.peakRssBytes))
+  const currentPeak = median(currentSamples.map((sample) => sample.peakRssBytes))
+  add('current.peakRss', currentPeak <= baselinePeak + RSS_ALLOWANCE_BYTES, {
     baselineBytes: baselinePeak,
     currentBytes: currentPeak,
     allowanceBytes: RSS_ALLOWANCE_BYTES
   })
-  const currentCacheLimits = after.v6.map((sample) => sample.cache.limitBytes)
-  const currentCacheUsed = after.v6.map((sample) => sample.cache.usedBytes)
+  const currentCacheLimits = currentSamples.map((sample) => sample.cache.limitBytes)
+  const currentCacheUsed = currentSamples.map((sample) => sample.cache.usedBytes)
   add(
-    'v6.cacheLimit',
+    'current.cacheLimit',
     currentCacheLimits.every((value) => value === MAIN_CACHE_BYTES),
     { actualBytes: currentCacheLimits, expectedBytes: MAIN_CACHE_BYTES }
   )
   add(
-    'v6.cacheUsed',
+    'current.cacheUsed',
     currentCacheUsed.every(
       (value, index) => value <= currentCacheLimits[index]
     ),

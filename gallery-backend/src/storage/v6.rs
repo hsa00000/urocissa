@@ -286,6 +286,7 @@ impl V6ObjectSchema {
             is_archived: self.is_archived,
             is_trashed: self.is_trashed,
             update_at: self.update_at,
+            timestamp_override_ms: None,
         }
     }
 }

@@ -15,8 +15,8 @@ use crate::public::error::{AppError, ErrorKind};
 use crate::public::structure::abstract_data::AbstractData;
 use crate::public::structure::album::AlbumCombined;
 use crate::public::structure::config::{APP_CONFIG, WriteBehindConfig};
+use crate::storage::current::StoredRecord;
 use crate::storage::store::RecordWriter;
-use crate::storage::v6::V6AbstractData;
 
 pub const FLUSH_CHUNK_SIZE: usize = 8_192;
 const CAPACITY_WAIT: Duration = Duration::from_secs(30);
@@ -1158,10 +1158,10 @@ fn persist_target_chunk(
     batch: &DirtyBatch,
 ) -> anyhow::Result<()> {
     for (slot_ref, id) in records {
-        let mut record = writer.get_v6(id.as_str())?;
-        apply_v6_overlay(&mut record, Some(*slot_ref), id.as_str(), &batch.operations);
+        let mut record = writer.get_stored(id.as_str())?;
+        apply_stored_overlay(&mut record, Some(*slot_ref), id.as_str(), &batch.operations);
         if let Some(record) = record {
-            writer.insert_v6_at(id.as_str(), record)?;
+            writer.insert_stored_at(id.as_str(), record)?;
         }
     }
     Ok(())
@@ -1174,12 +1174,12 @@ fn persist_target_chunk_profiled(
 ) -> anyhow::Result<Duration> {
     let mut overlay = Duration::ZERO;
     for (slot_ref, id) in records {
-        let mut record = writer.get_v6_profiled(id.as_str())?;
+        let mut record = writer.get_stored_profiled(id.as_str())?;
         let overlay_started = Instant::now();
-        apply_v6_overlay(&mut record, Some(*slot_ref), id.as_str(), &batch.operations);
+        apply_stored_overlay(&mut record, Some(*slot_ref), id.as_str(), &batch.operations);
         overlay = overlay.saturating_add(overlay_started.elapsed());
         if let Some(record) = record {
-            writer.insert_v6_at_profiled(id.as_str(), record)?;
+            writer.insert_stored_at_profiled(id.as_str(), record)?;
         }
     }
     Ok(overlay)
@@ -1208,10 +1208,10 @@ fn persist_structural_albums(
         before_flush_commit()?;
         TREE.store.write(|writer| {
             for (album_id, slot_ref) in &slots {
-                let mut record = writer.get_v6(album_id.as_str())?;
-                apply_v6_overlay(&mut record, *slot_ref, album_id.as_str(), &batch.operations);
+                let mut record = writer.get_stored(album_id.as_str())?;
+                apply_stored_overlay(&mut record, *slot_ref, album_id.as_str(), &batch.operations);
                 if let Some(record) = record {
-                    writer.insert_v6_at(album_id.as_str(), record)?;
+                    writer.insert_stored_at(album_id.as_str(), record)?;
                 } else {
                     writer.remove(album_id.as_str())?;
                 }
@@ -1269,7 +1269,7 @@ fn apply_record_operation(data: &mut AbstractData, operation: &DirtyOperation) {
     }
 }
 
-fn apply_v6_record_operation(data: &mut V6AbstractData, operation: &DirtyOperation) {
+fn apply_stored_record_operation(data: &mut StoredRecord, operation: &DirtyOperation) {
     match operation {
         DirtyOperation::Touch { changed_at, .. } => {
             let object = data.object_mut();
@@ -1317,8 +1317,8 @@ fn apply_v6_record_operation(data: &mut V6AbstractData, operation: &DirtyOperati
     }
 }
 
-fn apply_v6_overlay(
-    record: &mut Option<V6AbstractData>,
+fn apply_stored_overlay(
+    record: &mut Option<StoredRecord>,
     slot_ref: Option<crate::public::db::tree::state::SlotRef>,
     id: &str,
     operations: &[DirtyOperation],
@@ -1328,7 +1328,7 @@ fn apply_v6_overlay(
             DirtyOperation::AlbumCreate(album) | DirtyOperation::AlbumReplace(album)
                 if album.object.id.as_str() == id =>
             {
-                *record = Some(V6AbstractData::from(&AbstractData::Album(album.clone())));
+                *record = Some(StoredRecord::from(&AbstractData::Album(album.clone())));
             }
             DirtyOperation::AlbumDelete(album_id) if album_id.as_str() == id => {
                 *record = None;
@@ -1340,12 +1340,12 @@ fn apply_v6_overlay(
                 if slot_ref.is_some_and(|slot_ref| targets.contains(slot_ref)) =>
             {
                 if let Some(data) = record {
-                    apply_v6_record_operation(data, operation);
+                    apply_stored_record_operation(data, operation);
                 }
             }
             DirtyOperation::Description { target, .. } if slot_ref == Some(*target) => {
                 if let Some(data) = record {
-                    apply_v6_record_operation(data, operation);
+                    apply_stored_record_operation(data, operation);
                 }
             }
             _ => {}
@@ -1594,8 +1594,8 @@ mod tests {
         assert_eq!(first_update_at, 100);
         assert_eq!(second_update_at, 100);
 
-        let mut stored = V6AbstractData::from(&base);
-        apply_v6_record_operation(&mut stored, &operation);
+        let mut stored = StoredRecord::from(&base);
+        apply_stored_record_operation(&mut stored, &operation);
         let durable = stored.into_domain().unwrap();
         assert_eq!(durable.cache_version(), 7);
         let AbstractData::Image(durable) = durable else {
@@ -1716,8 +1716,8 @@ mod tests {
         let slot = SlotRef::new(1, 1);
         let target_set = TargetSet::from_slot_refs([slot], 64);
 
-        let mut stored = V6AbstractData::from(&data);
-        apply_v6_record_operation(
+        let mut stored = StoredRecord::from(&data);
+        apply_stored_record_operation(
             &mut stored,
             &DirtyOperation::Tags {
                 targets: target_set.clone(),
@@ -1725,7 +1725,7 @@ mod tests {
                 remove: BTreeSet::new(),
             },
         );
-        apply_v6_record_operation(
+        apply_stored_record_operation(
             &mut stored,
             &DirtyOperation::Flags {
                 targets: target_set,
@@ -1734,7 +1734,7 @@ mod tests {
                 trashed: Some(false),
             },
         );
-        apply_v6_record_operation(
+        apply_stored_record_operation(
             &mut stored,
             &DirtyOperation::Description {
                 target: slot,

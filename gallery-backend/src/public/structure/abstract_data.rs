@@ -429,6 +429,22 @@ mod performance_tests {
 }
 
 impl AbstractData {
+    pub fn timestamp_override_ms(&self) -> Option<i64> {
+        match self {
+            Self::Image(data) => data.object.timestamp_override_ms,
+            Self::Video(data) => data.object.timestamp_override_ms,
+            Self::Album(data) => data.object.timestamp_override_ms,
+        }
+    }
+
+    pub fn set_timestamp_override_ms(&mut self, value: Option<i64>) {
+        match self {
+            Self::Image(data) => data.object.timestamp_override_ms = value,
+            Self::Video(data) => data.object.timestamp_override_ms = value,
+            Self::Album(data) => data.object.timestamp_override_ms = value,
+        }
+    }
+
     /// Get the object hash/id
     pub fn hash(&self) -> ArrayString<64> {
         match self {
@@ -487,6 +503,9 @@ impl AbstractData {
     /// Compute timestamp for sorting based on priority list
     /// Checks fields in order: `DateTimeOriginal`, filename, `scan_time`, modified, random
     pub fn compute_timestamp(&self, priority_list: &[&str]) -> i64 {
+        if let Some(timestamp) = self.timestamp_override_ms() {
+            return timestamp;
+        }
         if let AbstractData::Album(alb) = self {
             return alb.metadata.created_time;
         }
@@ -760,6 +779,7 @@ impl AbstractData {
             is_archived: next(&mut state).is_multiple_of(20),
             is_trashed: next(&mut state).is_multiple_of(50),
             update_at: timestamp,
+            timestamp_override_ms: None,
         };
 
         if is_video {
@@ -1022,6 +1042,7 @@ impl AbstractData {
                 is_archived: vid.object.is_archived,
                 is_trashed: vid.object.is_trashed,
                 update_at: vid.object.update_at,
+                timestamp_override_ms: vid.object.timestamp_override_ms,
             };
             let metadata = ImageMetadata {
                 id: vid.metadata.id,

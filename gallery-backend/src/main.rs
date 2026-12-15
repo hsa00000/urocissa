@@ -68,14 +68,14 @@ fn main() {
             let data_table = match TREE.store.reader() {
                 Ok(data_table) => data_table,
                 Err(error) => {
-                    error!("Failed to open V6 records for startup: {error:#}");
+                    error!("Failed to open current records for startup: {error:#}");
                     return;
                 }
             };
             crate::perf_timing!(
                 "startup.storage_open",
                 storage_open_started,
-                "Opened the V6 database and typed records table."
+                "Opened the current database and typed records table."
             );
 
             let count_started = Instant::now();
@@ -85,21 +85,21 @@ fn main() {
             {
                 Ok(total_count) => total_count,
                 Err(error) => {
-                    error!("Failed to read the V6 records table length: {error:#}");
+                    error!("Failed to read the current records table length: {error:#}");
                     return;
                 }
             };
             crate::perf_timing!(
                 "startup.record_count",
                 count_started,
-                "Read {} object count from V6 table metadata.",
+                "Read {} object count from current table metadata.",
                 total_count
             );
 
             let (_, album_count) = match update_tree_from_reader(&data_table) {
                 Ok(counts) => counts,
                 Err(error) => {
-                    error!("Failed to build TreeState from V6 records: {error:#}");
+                    error!("Failed to build TreeState from current records: {error:#}");
                     return;
                 }
             };

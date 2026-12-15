@@ -76,6 +76,8 @@ pub struct ObjectSchema {
     pub is_archived: bool,
     pub is_trashed: bool,
     pub update_at: i64,
+    #[serde(default)]
+    pub timestamp_override_ms: Option<i64>,
 }
 
 impl ObjectSchema {
@@ -94,6 +96,7 @@ impl ObjectSchema {
             is_archived: false,
             is_trashed: false,
             update_at,
+            timestamp_override_ms: None,
         }
     }
 

@@ -74,8 +74,8 @@ struct FormatSample {
 #[serde(rename_all = "camelCase")]
 struct GateSummary {
     v5_median_ms: f64,
-    v6_median_ms: f64,
-    v6_to_v5_ratio: f64,
+    current_median_ms: f64,
+    current_to_v5_ratio: f64,
     maximum_peak_rss_bytes: u64,
     relative_speed_passed: bool,
     rss_passed: bool,
@@ -95,7 +95,7 @@ struct StorageHarnessReport {
     migration_destination_record_scans: u8,
     normal_startup_record_iterations: u8,
     v5: Vec<FormatSample>,
-    v6: Vec<FormatSample>,
+    current: Vec<FormatSample>,
     gate: GateSummary,
 }
 
@@ -126,7 +126,7 @@ pub fn run() -> Result<()> {
     let db_dir = root.join("db");
     std::fs::create_dir_all(&db_dir)?;
     let v5_path = db_dir.join("index_v5.redb");
-    let v6_path = db_dir.join("index_v6.redb");
+    let current_path = db_dir.join(crate::storage::current::DB_FILE_NAME);
 
     let fixture_started = Instant::now();
     create_v5_fixture(&v5_path, records)?;
@@ -143,9 +143,9 @@ pub fn run() -> Result<()> {
     let migration_wall_ms = elapsed_ms(migration_started);
     let migration_peak_rss_bytes = performance::memory_snapshot().phase_peak_rss_bytes;
 
-    let mut v6 = Vec::with_capacity(samples);
+    let mut current = Vec::with_capacity(samples);
     for sample in 0..samples {
-        v6.push(benchmark_v6(&v6_path, records, sample)?);
+        current.push(benchmark_current(&current_path, records, sample)?);
     }
 
     let v5_median_ms = median(
@@ -153,29 +153,30 @@ pub fn run() -> Result<()> {
             .map(|sample| sample.tree_state_with_decode_ms)
             .collect(),
     );
-    let v6_median_ms = median(
-        v6.iter()
+    let current_median_ms = median(
+        current
+            .iter()
             .map(|sample| sample.tree_state_with_decode_ms)
             .collect(),
     );
-    let v6_to_v5_ratio = v6_median_ms / v5_median_ms.max(f64::EPSILON);
+    let current_to_v5_ratio = current_median_ms / v5_median_ms.max(f64::EPSILON);
     let maximum_peak_rss_bytes = v5
         .iter()
-        .chain(&v6)
+        .chain(&current)
         .map(|sample| sample.peak_rss_bytes)
         .chain([migration_peak_rss_bytes])
         .max()
         .unwrap_or(0);
     let gate = GateSummary {
         v5_median_ms,
-        v6_median_ms,
-        v6_to_v5_ratio,
+        current_median_ms,
+        current_to_v5_ratio,
         maximum_peak_rss_bytes,
-        relative_speed_passed: v6_to_v5_ratio <= 1.15,
+        relative_speed_passed: current_to_v5_ratio <= 1.15,
         rss_passed: maximum_peak_rss_bytes <= RSS_LIMIT_BYTES,
     };
     let report = StorageHarnessReport {
-        schema_version: 1,
+        schema_version: 2,
         records,
         samples,
         fixture_generation_ms,
@@ -183,10 +184,10 @@ pub fn run() -> Result<()> {
         migration_records_per_second: records_per_second(records, migration_wall_ms),
         migration_peak_rss_bytes,
         migration_source_record_scans: 1,
-        migration_destination_record_scans: 0,
+        migration_destination_record_scans: 1,
         normal_startup_record_iterations: 1,
         v5,
-        v6,
+        current,
         gate,
     };
 
@@ -202,8 +203,8 @@ pub fn run() -> Result<()> {
 
     if !report.gate.relative_speed_passed || !report.gate.rss_passed {
         bail!(
-            "storage gate failed: V6/V5={:.3} (limit 1.150), peak RSS={} bytes (limit {} bytes)",
-            report.gate.v6_to_v5_ratio,
+            "storage gate failed: current/V5={:.3} (limit 1.150), peak RSS={} bytes (limit {} bytes)",
+            report.gate.current_to_v5_ratio,
             report.gate.maximum_peak_rss_bytes,
             RSS_LIMIT_BYTES
         );
@@ -286,8 +287,8 @@ fn benchmark_v5(path: &Path, expected: u64, sample: usize) -> Result<FormatSampl
     })
 }
 
-fn benchmark_v6(path: &Path, expected: u64, sample: usize) -> Result<FormatSample> {
-    performance::set_phase(&format!("storage-harness.v6.{sample}"));
+fn benchmark_current(path: &Path, expected: u64, sample: usize) -> Result<FormatSample> {
+    performance::set_phase(&format!("storage-harness.current.{sample}"));
     let open_started = Instant::now();
     let store = DataStore::open(path)?;
     let reader = store.reader()?;
@@ -296,7 +297,7 @@ fn benchmark_v6(path: &Path, expected: u64, sample: usize) -> Result<FormatSampl
     let count_started = Instant::now();
     let count = reader.len()?;
     let record_count_ms = elapsed_ms(count_started);
-    ensure_count("V6", count, expected)?;
+    ensure_count("current", count, expected)?;
 
     let decode_started = Instant::now();
     for entry in reader.values()? {
@@ -311,9 +312,9 @@ fn benchmark_v6(path: &Path, expected: u64, sample: usize) -> Result<FormatSampl
         .map(|entry| entry.map(crate::storage::store::RecordValue::into_value));
     let state = TreeState::try_from_records_with_capacity(
         records,
-        usize::try_from(expected).context("V6 fixture count exceeds usize")?,
+        usize::try_from(expected).context("current fixture count exceeds usize")?,
     )?;
-    ensure_count("V6 TreeState", state.len() as u64, expected)?;
+    ensure_count("current TreeState", state.len() as u64, expected)?;
     let tree_state_with_decode_ms = elapsed_ms(build_started);
     let peak_rss_bytes = performance::memory_snapshot().phase_peak_rss_bytes;
     black_box(&state);

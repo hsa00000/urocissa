@@ -7,11 +7,16 @@ pub mod edit_description;
 pub mod edit_flags;
 pub mod edit_share;
 pub mod edit_tag;
+pub mod edit_timestamp;
 pub mod regenerate_thumbnail;
 pub mod reindex;
 pub mod rotate_image;
 pub fn generate_put_routes() -> Vec<Route> {
     routes![
+        edit_timestamp::timestamp_preview,
+        edit_timestamp::timestamp_preview_page,
+        edit_timestamp::edit_timestamps,
+        edit_timestamp::delete_timestamp_preview,
         edit_album::edit_album,
         edit_album::set_album_cover,
         edit_album::set_album_title,
