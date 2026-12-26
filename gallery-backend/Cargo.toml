@@ -39,6 +39,7 @@ envy = "0.4.2"
 filetime = "0.2.29"
 futures = "0.3.33"
 figment = { version = "0.10", features = ["json"] }
+heifer = { version = "1.11", default-features = false, features = ["avif", "heic", "image"] }
 http-range = "0.1.6"
 image = "0.25.10"
 image_hasher = "3.1.1"
