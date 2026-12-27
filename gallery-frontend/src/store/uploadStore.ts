@@ -14,7 +14,10 @@ export const IMAGE_EXTENSIONS = [
   'tif',
   'tiff',
   'webp',
-  'bmp'
+  'bmp',
+  'heic',
+  'heif',
+  'avif'
 ] as const
 
 export const VIDEO_EXTENSIONS = [

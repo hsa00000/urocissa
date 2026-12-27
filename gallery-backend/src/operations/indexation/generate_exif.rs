@@ -1,7 +1,13 @@
 use crate::public::structure::abstract_data::AbstractData;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
-use std::{collections::BTreeMap, io, path::Path, process::Command, sync::LazyLock};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    path::Path,
+    process::Command,
+    sync::LazyLock,
+};
 
 /// Extract EXIF metadata for images. On any failure, returns the original
 /// map (possibly empty). Errors inside `read_exif` carry detailed context.
@@ -12,9 +18,22 @@ pub fn generate_exif_for_image(abstract_data: &AbstractData) -> BTreeMap<String,
 /// Extract image metadata from the canonical imported object. Reindexing must
 /// never depend on an alias path because aliases may be removed after import.
 pub fn generate_exif_for_image_path(file_path: &Path) -> BTreeMap<String, String> {
-    read_exif(file_path)
+    let mut exif = read_exif(file_path)
         .map(|exif| collect_primary_exif(&exif))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // HEIC and AVIF store the rotation in the container too, and decoding applies that one.
+    if is_heif(file_path) {
+        exif.remove("Orientation");
+    }
+    exif
+}
+
+/// Look at the content, since phones and chat apps also write HEIC photos named `.jpg`.
+fn is_heif(file_path: &Path) -> bool {
+    let mut header = [0; 8];
+    std::fs::File::open(file_path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| header.ends_with(b"ftyp"))
 }
 
 fn collect_primary_exif(exif: &exif::Exif) -> BTreeMap<String, String> {
