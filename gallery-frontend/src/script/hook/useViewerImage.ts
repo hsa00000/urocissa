@@ -25,7 +25,11 @@ export function useViewerImage(
   watch([source, previewOnly, attempt], async ([image, restricted], _, cleanup) => {
     url.value = undefined
     failed.value = preview.value = false
-    if (!image || (restricted && !allowPreview)) return
+    if (!image) return
+    // Both rotation and reindexing bump the preview version. Without a saved
+    // angle, dimensions cannot rule out a half-turn or a rotated square.
+    const requirePreview = restricted || image.cacheVersion > 0
+    if (requirePreview && !allowPreview) return
     const controller = new AbortController()
     const signal = controller.signal
     let owned: string | undefined
@@ -35,7 +39,7 @@ export function useViewerImage(
     })
 
     try {
-      if (restricted) await tokens.refreshHashTokenIfExpired(image.id)
+      if (requirePreview) await tokens.refreshHashTokenIfExpired(image.id)
       else await tokens.tryRefreshAndStoreTokenToDb(image.id)
       const token = tokens.hashTokenMap.get(image.id)
       signal.throwIfAborted()
@@ -57,8 +61,8 @@ export function useViewerImage(
         return img
       }
 
-      let usePreview = restricted
-      if (!restricted) {
+      let usePreview = requirePreview
+      if (!requirePreview) {
         try {
           const img = await load(getSrcOriginal(image.id, true, image.ext, image.updateAt))
           // Gallery rotation can change the preview without changing the file.

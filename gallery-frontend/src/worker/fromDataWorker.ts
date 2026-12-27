@@ -64,7 +64,9 @@ export function handleDataWorkerReturn(dataWorker: Worker, isolationId: Isolatio
           registerHashTokenExpiration(isolationId, data.id, hashTokenExpiresAt)
         }
       })
-      dataStore.batchFetched.set(payload.batch, true)
+      if (payload.fetchMethod === 'batch') {
+        dataStore.batchFetched.set(payload.batch, true)
+      }
       optimisticUpdateStore.selfUpdate()
     },
 

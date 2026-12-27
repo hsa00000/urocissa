@@ -89,6 +89,7 @@ export interface FetchRowPayload {
 
 // === From DataWorker Payloads ===
 export interface ReturnDataPayload {
+  fetchMethod: FetchDataMethod
   batch: number
   slicedDataArray: SlicedData[]
 }

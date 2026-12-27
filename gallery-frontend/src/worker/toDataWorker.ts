@@ -65,7 +65,7 @@ self.addEventListener('message', (e) => {
           }
         }
 
-        postToMainData.returnData({ batch: batch, slicedDataArray: slicedDataArray })
+        postToMainData.returnData({ fetchMethod, batch, slicedDataArray })
       }
     },
     fetchRow: async (payload) => {
