@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, shallowRef } from 'vue'
+import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useSearchHistoryStore } from '@/store/searchHistoryStore'
 import AdvancedSearchDialog from './AdvancedSearchDialog.vue'
@@ -45,10 +45,11 @@ const emit = defineEmits<{
 
 const { smAndDown } = useDisplay()
 const searchHistoryStore = useSearchHistoryStore()
-const searchFocused = shallowRef(false)
+const historyMenu = useTemplateRef<{ contentEl?: HTMLElement }>('historyMenu')
+const hasHistory = computed(() => searchHistoryStore.history.length > 0)
+const historyOpen = shallowRef(false)
 const showMobileSearch = shallowRef(false)
 const showAdvancedSearch = shallowRef(false)
-let blurTimeout: ReturnType<typeof setTimeout> | null = null
 
 const desktopIsCenteredQuarter = computed(
   () => props.desktopLayout === 'center-quarter'
@@ -75,28 +76,23 @@ const saveDisabled = computed(
   () => !props.canSave || (searchQuery.value?.trim() ?? '') === ''
 )
 
-function clearBlurTimeout(): void {
-  if (blurTimeout === null) return
-  clearTimeout(blurTimeout)
-  blurTimeout = null
+// Vuetify restores focus to the activator in the closing render cycle.
+let closingHistory = false
+watch(historyOpen, open => {
+  if (open) return
+  closingHistory = true
+  void nextTick(() => { closingHistory = false })
+})
+
+function onSearchClick(event: MouseEvent): void {
+  // A second click can reopen history while the field still has focus.
+  if (event.target instanceof HTMLInputElement) historyOpen.value = hasHistory.value
 }
 
-function closeSearchHistory(): void {
-  clearBlurTimeout()
-  searchFocused.value = false
-}
-
-function onSearchFocus(): void {
-  clearBlurTimeout()
-  searchFocused.value = searchHistoryStore.history.length > 0
-}
-
-function onSearchBlur(): void {
-  clearBlurTimeout()
-  blurTimeout = setTimeout(() => {
-    searchFocused.value = false
-    blurTimeout = null
-  }, 200)
+function onSearchBlur(event: FocusEvent): void {
+  const next = event.relatedTarget
+  if (next instanceof Node && historyMenu.value?.contentEl?.contains(next) === true) return
+  historyOpen.value = false
 }
 
 function commitSearch(rawQuery: string | null): string {
@@ -105,7 +101,7 @@ function commitSearch(rawQuery: string | null): string {
 
   if (query !== '') searchHistoryStore.add(query)
 
-  closeSearchHistory()
+  historyOpen.value = false
   showMobileSearch.value = false
   return query
 }
@@ -119,6 +115,10 @@ function submitCurrentSearch(): void {
   applySearch(searchQuery.value)
 }
 
+function onSearchEnter(event: KeyboardEvent): void {
+  if (!event.isComposing && !event.repeat) submitCurrentSearch()
+}
+
 function clearAndSearch(): void {
   applySearch(null)
 }
@@ -129,16 +129,16 @@ function selectHistoryItem(query: string): void {
 
 function removeHistoryItem(index: number): void {
   searchHistoryStore.remove(index)
-  if (searchHistoryStore.history.length === 0) closeSearchHistory()
+  if (searchHistoryStore.history.length === 0) historyOpen.value = false
 }
 
 function clearSearchHistory(): void {
   searchHistoryStore.clear()
-  closeSearchHistory()
+  historyOpen.value = false
 }
 
 function openAdvancedSearch(): void {
-  closeSearchHistory()
+  historyOpen.value = false
   showAdvancedSearch.value = true
 }
 
@@ -166,12 +166,10 @@ function saveCurrentSearch(): void {
   if (saveDisabled.value || query === '') return
 
   searchQuery.value = query
-  closeSearchHistory()
+  historyOpen.value = false
   showMobileSearch.value = false
   emit('save', query)
 }
-
-onUnmounted(clearBlurTimeout)
 </script>
 
 <template>
@@ -185,7 +183,9 @@ onUnmounted(clearBlurTimeout)
   >
     <v-card-text class="pa-0 bg-surface">
       <v-menu
-        v-model="searchFocused"
+        ref="historyMenu"
+        v-model="historyOpen"
+        :disabled="!hasHistory"
         :close-on-content-click="false"
         :open-on-click="false"
         offset="4"
@@ -211,9 +211,10 @@ onUnmounted(clearBlurTimeout)
             v-bind="menuProps"
             @click:prepend-inner="submitCurrentSearch"
             @click:clear="clearAndSearch"
-            @keyup.enter="submitCurrentSearch"
-            @focus="onSearchFocus"
+            @keydown.enter="onSearchEnter"
+            @focus="historyOpen = !closingHistory && hasHistory"
             @blur="onSearchBlur"
+            @click:control="onSearchClick"
           >
             <template #clear="{ props: clearProps }">
               <v-btn
@@ -257,7 +258,7 @@ onUnmounted(clearBlurTimeout)
         </template>
 
         <SearchHistoryList
-          v-if="searchHistoryStore.history.length > 0"
+          v-if="hasHistory"
           :history="searchHistoryStore.history"
           @select="selectHistoryItem"
           @remove="removeHistoryItem"
